@@ -17,6 +17,8 @@ pub enum DatabaseError {
     StorageError(StorageError),
     /// Transaction error.
     TransactionError(String),
+    /// A conflicting transaction holds a row lock.
+    LockConflict,
     /// Session error.
     SessionError(String),
     /// Invalid state error.
@@ -39,6 +41,7 @@ impl fmt::Display for DatabaseError {
             DatabaseError::ExecutionError(msg) => write!(f, "execution error: {}", msg),
             DatabaseError::StorageError(e) => write!(f, "storage error: {}", e),
             DatabaseError::TransactionError(msg) => write!(f, "transaction error: {}", msg),
+            DatabaseError::LockConflict => write!(f, "could not acquire row lock"),
             DatabaseError::SessionError(msg) => write!(f, "session error: {}", msg),
             DatabaseError::InvalidState(msg) => write!(f, "invalid state: {}", msg),
             DatabaseError::NotImplemented(msg) => write!(f, "not implemented: {}", msg),

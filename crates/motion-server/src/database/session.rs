@@ -28,6 +28,9 @@ use super::engine::Database;
 use super::error::{DatabaseError, DatabaseResult};
 use super::result::{ExecuteResult, StatementResult};
 
+mod transactions;
+pub(super) use transactions::LockManager;
+
 /// Unique session identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId(u64);
@@ -117,6 +120,9 @@ pub struct Session {
     current_txn: Option<TxnId>,
     /// Undo log for the current transaction (reversed on ROLLBACK).
     undo_log: Vec<UndoEntry>,
+    savepoints: Vec<(String, usize, usize)>,
+    held: Vec<transactions::RowKey>,
+    cache_epoch: u64,
     /// Reference to the database engine (for multi-database).
     database: Arc<Database>,
     /// Current database name for this session.
@@ -155,6 +161,9 @@ impl Session {
             config,
             current_txn: None,
             undo_log: Vec::new(),
+            savepoints: Vec::new(),
+            held: Vec::new(),
+            cache_epoch: 0,
             database,
             current_database,
             variables: HashMap::new(),
@@ -184,6 +193,9 @@ impl Session {
             config,
             current_txn: None,
             undo_log: Vec::new(),
+            savepoints: Vec::new(),
+            held: Vec::new(),
+            cache_epoch: 0,
             database,
             current_database,
             variables: HashMap::new(),
@@ -289,6 +301,8 @@ impl Session {
         }
 
         // Discard undo log — changes are now permanent
+        self.savepoints.clear();
+        self.release_locks(0);
         self.undo_log.clear();
         self.current_txn = None;
         self.state = SessionState::Idle;
@@ -305,24 +319,8 @@ impl Session {
             return Ok(());
         }
 
-        // Replay undo log in reverse to undo all changes
-        let undo_entries: Vec<UndoEntry> = self.undo_log.drain(..).rev().collect();
-        for entry in undo_entries {
-            match entry {
-                UndoEntry::Insert { table, pk_values } => {
-                    // Undo INSERT by deleting the row
-                    let _ = self.storage().execute_delete(&table, &pk_values);
-                }
-                UndoEntry::Delete { table, old_row } => {
-                    // Undo DELETE by re-inserting the old row
-                    let _ = self.storage().execute_insert(&table, vec![old_row]);
-                }
-                UndoEntry::Update { table, old_row } => {
-                    // Undo UPDATE by restoring the old row
-                    let _ = self.storage().execute_update(&table, old_row);
-                }
-            }
-        }
+        self.revert(0, 0)?;
+        self.savepoints.clear();
 
         self.current_txn = None;
         self.state = SessionState::Idle;
@@ -411,15 +409,7 @@ impl Session {
                 .trim_end_matches(';')
                 .to_string();
             if !table_name.is_empty() {
-                if let Some(store) = self.storage().get_table(&table_name) {
-                    store.clear();
-                    return Ok(StatementResult::ddl("TRUNCATE TABLE"));
-                } else {
-                    return Err(DatabaseError::ExecutionError(format!(
-                        "table \"{}\" does not exist",
-                        table_name
-                    )));
-                }
+                return self.truncate(&table_name);
             }
         }
 
@@ -451,16 +441,43 @@ impl Session {
         }
 
         // Log slow queries
-        let slow_threshold = self.config.slow_query_threshold_ms;
-
-        // Parse the SQL
         let statement = Parser::parse_one(sql)?;
+        self.execute_parsed(&statement, sql, start)
+    }
+
+    pub(crate) fn reset_for_pool(&mut self) -> DatabaseResult<()> {
+        self.rollback()?;
+        self.variables.clear();
+        self.current_database = super::DEFAULT_DATABASE_NAME.to_owned();
+        self.identity = Identity::system();
+        self.plan_cache.clear();
+        self.result_cache.clear();
+        self.state = SessionState::Idle;
+        Ok(())
+    }
+
+    pub(crate) fn execute_bound(
+        &mut self,
+        statement: &Statement,
+        sql: &str,
+    ) -> DatabaseResult<StatementResult> {
+        self.statement_count += 1;
+        self.execute_parsed(statement, sql, Instant::now())
+    }
+
+    fn execute_parsed(
+        &mut self,
+        statement: &Statement,
+        sql: &str,
+        start: Instant,
+    ) -> DatabaseResult<StatementResult> {
+        let slow_threshold = self.config.slow_query_threshold_ms;
 
         // Authorize the statement before execution
         self.authorize_statement(&statement)?;
 
         // Execute based on statement type
-        let result = self.execute_statement(&statement, sql, start);
+        let result = self.run_statement(&statement, sql, start);
 
         // Slow query logging
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -1026,6 +1043,16 @@ impl Session {
                             self.identity.username, db, table
                         )));
                     }
+                    if select.row_lock.is_some()
+                        && !self
+                            .authorizer
+                            .check_table(&self.identity, db, table, Privilege::Update)
+                            .is_allowed()
+                    {
+                        return Err(DatabaseError::AuthorizationError(
+                            "locking SELECT requires UPDATE privilege".into(),
+                        ));
+                    }
                 }
                 // If no FROM tables (e.g. SELECT 1), allow
                 if tables.is_empty() && !select.from.is_empty() {
@@ -1133,6 +1160,9 @@ impl Session {
             Statement::Begin
             | Statement::Commit
             | Statement::Rollback
+            | Statement::Savepoint(_)
+            | Statement::RollbackTo(_)
+            | Statement::Release(_)
             | Statement::ShowTables
             | Statement::ShowDatabases
             | Statement::DescribeTable(_)
@@ -1234,7 +1264,7 @@ impl Session {
             // Authorize before execution
             self.authorize_statement(statement)?;
 
-            let result = self.execute_statement(statement, sql, start);
+            let result = self.run_statement(statement, &format!("{statement:?}"), start);
 
             // Audit each statement
             let success = result.is_ok();
@@ -1274,6 +1304,9 @@ impl Session {
             Statement::Rollback => {
                 self.rollback()?;
                 Ok(StatementResult::transaction("ROLLBACK"))
+            }
+            Statement::Savepoint(_) | Statement::RollbackTo(_) | Statement::Release(_) => {
+                self.checkpoint(statement)
             }
 
             // DDL - invalidate plan cache and result cache when schema changes
@@ -1353,6 +1386,11 @@ impl Session {
                 Ok(StatementResult::ddl("DROP DATABASE"))
             }
             Statement::UseDatabase(name) => {
+                if self.in_transaction() {
+                    return Err(DatabaseError::TransactionError(
+                        "cannot switch database during a transaction".into(),
+                    ));
+                }
                 // Verify the database exists before switching
                 let existing = self.database.list_databases();
                 if !existing.iter().any(|db| db == name) {
@@ -1851,7 +1889,9 @@ impl Session {
                     let old_rows = {
                         let store = self.storage().get_table(table_name).ok_or_else(|| {
                             DatabaseError::StorageError(
-                                motion_sql::storage::StorageError::TableNotFound(table_name.clone()),
+                                motion_sql::storage::StorageError::TableNotFound(
+                                    table_name.clone(),
+                                ),
                             )
                         })?;
                         store.scan_all().map_err(DatabaseError::StorageError)?
@@ -2222,73 +2262,80 @@ impl Session {
         }
 
         // Handle ON CONFLICT clause
+        for row in &rows {
+            self.lock_row(table_name, &table_info, row, true)?;
+        }
+        let mut written = Vec::with_capacity(rows.len());
         let on_conflict = &insert.on_conflict;
-        let count = if on_conflict.is_some() {
-            let mut inserted = 0u64;
-            for row in &rows {
-                match self.storage().execute_insert(table_name, vec![row.clone()]) {
-                    Ok(n) => inserted += n,
-                    Err(motion_sql::storage::StorageError::PrimaryKeyViolation(_)) => {
-                        match on_conflict.as_ref().unwrap().action {
-                            motion_sql::parser::ConflictAction::DoNothing => {
-                                // Skip this row silently
-                                continue;
-                            }
-                            motion_sql::parser::ConflictAction::DoUpdate(ref assignments) => {
-                                // Update the existing row with the assignment expressions
-                                let pk_vals: Vec<Value> = table_info
-                                    .primary_key
-                                    .iter()
-                                    .map(|&i| row.get(i).cloned().unwrap_or(Value::Null))
-                                    .collect();
-                                // Build a simple WHERE clause matching PK
-                                let pk_col = table_info
-                                    .primary_key
-                                    .first()
-                                    .and_then(|&i| table_info.schema.field(i))
-                                    .map(|f| f.name().to_string())
-                                    .unwrap_or_default();
-                                let pk_val = pk_vals.first().cloned().unwrap_or(Value::Null);
-
-                                // Build SET assignments and execute as UPDATE
-                                let set_parts: Vec<String> = assignments
-                                    .iter()
-                                    .map(|a| format!("{} = {:?}", a.column.column, a.value))
-                                    .collect();
-                                let update_sql = format!(
-                                    "UPDATE {} SET {} WHERE {} = {}",
-                                    table_name,
-                                    set_parts.join(", "),
-                                    pk_col,
-                                    pk_val,
+        for row in &rows {
+            match self.storage().execute_insert(table_name, vec![row.clone()]) {
+                Ok(_) => {
+                    written.push(row.clone());
+                    self.undo_log.push(UndoEntry::Insert {
+                        table: table_name.clone(),
+                        pk_values: Self::row_key(&table_info, row),
+                    });
+                }
+                Err(motion_sql::storage::StorageError::PrimaryKeyViolation(_))
+                    if on_conflict.is_some() =>
+                {
+                    match on_conflict.as_ref().unwrap().action {
+                        motion_sql::parser::ConflictAction::DoNothing => {
+                            // Skip this row silently
+                            continue;
+                        }
+                        motion_sql::parser::ConflictAction::DoUpdate(ref assignments) => {
+                            // Update the existing row with the assignment expressions
+                            let pk_vals = Self::row_key(&table_info, row);
+                            let old = self
+                                .storage()
+                                .get_by_key(table_name, &pk_vals)?
+                                .ok_or_else(|| {
+                                    DatabaseError::ExecutionError("missing conflicting row".into())
+                                })?;
+                            let mut new = old.clone();
+                            for a in assignments {
+                                let index = table_info
+                                    .schema
+                                    .index_of(&a.column.column)
+                                    .ok_or_else(|| {
+                                        DatabaseError::ExecutionError(
+                                            "unknown assignment column".into(),
+                                        )
+                                    })?;
+                                let input = if matches!(&a.value, Expr::Column(c) if c.table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("excluded")))
+                                {
+                                    row
+                                } else {
+                                    &old
+                                };
+                                new.set(
+                                    index,
+                                    self.eval_expr(input, &a.value, &table_info.schema)?,
                                 );
-                                let _ = self.execute(&update_sql);
-                                inserted += 1;
                             }
+                            self.validate_row(&new, &table_info)?;
+                            self.validate_unique(&new, table_name, &table_info, Some(&pk_vals))?;
+                            if Self::row_key(&table_info, &new) != pk_vals {
+                                return Err(DatabaseError::ExecutionError(
+                                    "primary key change unsupported".into(),
+                                ));
+                            }
+                            self.storage().execute_update(table_name, new.clone())?;
+                            self.sync_hnsw_update(table_name, &table_info, &old, &new);
+                            self.undo_log.push(UndoEntry::Update {
+                                table: table_name.clone(),
+                                old_row: old,
+                            });
+                            written.push(new);
                         }
                     }
-                    Err(e) => return Err(DatabaseError::StorageError(e)),
                 }
-            }
-            inserted
-        } else {
-            self.storage().execute_insert(table_name, rows.clone())?
-        };
-
-        // Record undo entries for transaction rollback
-        if self.in_transaction() {
-            for row in &rows {
-                let pk_values: Vec<Value> = table_info
-                    .primary_key
-                    .iter()
-                    .map(|&i| row.get(i).cloned().unwrap_or(Value::Null))
-                    .collect();
-                self.undo_log.push(UndoEntry::Insert {
-                    table: table_name.to_string(),
-                    pk_values,
-                });
+                Err(e) => return Err(DatabaseError::StorageError(e)),
             }
         }
+        rows = written;
+        let count = rows.len() as u64;
 
         // Populate any HNSW vector indexes for this table
         let vim = self.database.vector_index_manager();
@@ -2381,6 +2428,12 @@ impl Session {
             self.validate_unique(&new_row, table_name, &table_info, Some(&pk_vals))?;
 
             // Update the row
+            self.lock_row(table_name, &table_info, &row, true)?;
+            if Self::row_key(&table_info, &row) != Self::row_key(&table_info, &new_row) {
+                return Err(DatabaseError::ExecutionError(
+                    "primary key change unsupported".into(),
+                ));
+            }
             if self.storage().execute_update(table_name, new_row.clone())? {
                 // Record undo entry before sync
                 if self.in_transaction() {
@@ -2422,11 +2475,6 @@ impl Session {
         let batches = self.storage().execute_scan(table_name)?;
         let all_rows: Vec<Row> = batches.iter().flat_map(|b| b.rows()).collect();
 
-        let pk_col_names = table_info.primary_key_columns();
-        let pk_col_indices: Vec<usize> = pk_col_names
-            .iter()
-            .filter_map(|name| table_info.schema.index_of(name))
-            .collect();
         let mut deleted_count = 0u64;
         let mut deleted_rows = Vec::new();
 
@@ -2439,11 +2487,9 @@ impl Session {
             }
 
             // Get primary key values
-            let key_values: Vec<Value> = pk_col_indices
-                .iter()
-                .map(|&i| row.get(i).cloned().unwrap_or(Value::Null))
-                .collect();
+            let key_values = Self::row_key(&table_info, &row);
 
+            self.lock_row(table_name, &table_info, &row, true)?;
             if self.storage().execute_delete(table_name, &key_values)? {
                 // Record undo entry for rollback
                 if self.in_transaction() {
@@ -3131,7 +3177,10 @@ impl Session {
 
         // Check for nested loop joins (potentially expensive)
         let nl_joins = plan.find_operators(|op| {
-            matches!(op, motion_sql::physical::PhysicalOperator::NestedLoopJoin(_))
+            matches!(
+                op,
+                motion_sql::physical::PhysicalOperator::NestedLoopJoin(_)
+            )
         });
         for op in &nl_joins {
             if let motion_sql::physical::PhysicalOperator::NestedLoopJoin(join) = op {
@@ -4044,6 +4093,7 @@ impl Session {
         if self.current_txn.is_some() {
             let _ = self.rollback();
         }
+        self.release_locks(0);
         self.state = SessionState::Closed;
     }
 }

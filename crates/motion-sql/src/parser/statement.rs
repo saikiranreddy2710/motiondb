@@ -45,6 +45,12 @@ pub enum Statement {
     Commit,
     /// ROLLBACK transaction.
     Rollback,
+    /// Establish a named transaction checkpoint.
+    Savepoint(String),
+    /// Revert changes made after a checkpoint.
+    RollbackTo(String),
+    /// Forget a checkpoint and any nested checkpoints.
+    Release(String),
     /// EXPLAIN query.
     Explain {
         /// The statement being explained.
@@ -198,6 +204,16 @@ impl Statement {
             })),
             sql_ast::Statement::StartTransaction { .. } => Ok(Statement::Begin),
             sql_ast::Statement::Commit { .. } => Ok(Statement::Commit),
+            sql_ast::Statement::Savepoint { name } => {
+                Ok(Statement::Savepoint(savepoint_name(name)))
+            }
+            sql_ast::Statement::ReleaseSavepoint { name } => {
+                Ok(Statement::Release(savepoint_name(name)))
+            }
+            sql_ast::Statement::Rollback {
+                savepoint: Some(name),
+                ..
+            } => Ok(Statement::RollbackTo(savepoint_name(name))),
             sql_ast::Statement::Rollback { .. } => Ok(Statement::Rollback),
             sql_ast::Statement::Explain {
                 statement,
@@ -455,7 +471,12 @@ impl Statement {
     pub fn is_txn_control(&self) -> bool {
         matches!(
             self,
-            Statement::Begin | Statement::Commit | Statement::Rollback
+            Statement::Begin
+                | Statement::Commit
+                | Statement::Rollback
+                | Statement::Savepoint(_)
+                | Statement::RollbackTo(_)
+                | Statement::Release(_)
         )
     }
 }
@@ -463,6 +484,9 @@ impl Statement {
 /// SELECT statement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelectStatement {
+    /// Optional row locking clause.
+    #[serde(default)]
+    pub row_lock: Option<RowLock>,
     /// WITH clause (Common Table Expressions).
     pub ctes: Vec<CTE>,
     /// Whether DISTINCT is specified.
@@ -485,10 +509,28 @@ pub struct SelectStatement {
     pub offset: Option<u64>,
 }
 
+fn savepoint_name(name: sql_ast::Ident) -> String {
+    if name.quote_style.is_some() {
+        name.value
+    } else {
+        name.value.to_ascii_lowercase()
+    }
+}
+
+/// Lock requested by a locking SELECT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowLock {
+    /// Exclusive (FOR UPDATE) or shared (FOR SHARE).
+    pub exclusive: bool,
+    /// Fail immediately on a conflicting lock.
+    pub nowait: bool,
+}
+
 impl SelectStatement {
     /// Creates a new SELECT statement.
     pub fn new() -> Self {
         Self {
+            row_lock: None,
             ctes: Vec::new(),
             distinct: false,
             columns: Vec::new(),
@@ -504,6 +546,23 @@ impl SelectStatement {
 
     /// Converts from sqlparser's Query.
     pub fn from_sql_ast(query: sql_ast::Query) -> ParseResult<Self> {
+        let row_lock = match query.locks.as_slice() {
+            [] => None,
+            [lock]
+                if lock.of.is_none()
+                    && !matches!(lock.nonblock, Some(sql_ast::NonBlock::SkipLocked)) =>
+            {
+                Some(RowLock {
+                    exclusive: matches!(lock.lock_type, sql_ast::LockType::Update),
+                    nowait: lock.nonblock.is_some(),
+                })
+            }
+            _ => {
+                return Err(ParseError::Unsupported(
+                    "locking clause (OF, SKIP LOCKED or multiple locks)".into(),
+                ))
+            }
+        };
         // Parse CTEs
         let is_recursive = query.with.as_ref().map(|w| w.recursive).unwrap_or(false);
         let ctes: ParseResult<Vec<_>> = query
@@ -554,6 +613,7 @@ impl SelectStatement {
                 let offset = query.offset.and_then(|o| extract_limit(&o.value));
 
                 Ok(Self {
+                    row_lock,
                     ctes: ctes?,
                     distinct: select.distinct.is_some(),
                     columns: columns?,
