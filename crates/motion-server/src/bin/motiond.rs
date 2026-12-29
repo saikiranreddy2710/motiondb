@@ -334,9 +334,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         .parse()
         .context("Invalid PG wire address")?;
 
-    let pg_factory = Arc::new(motion_server::pgwire_handler::MotionPgWireFactory::new(
-        db.clone(),
-    ));
+    let pg_factory = motion_server::connection::SessionPool::new(db.clone(), config.max_connections);
 
     // MySQL wire protocol on port+1 (default: 5433)
     let mysql_port = config.port.saturating_add(1);
@@ -412,13 +410,14 @@ async fn run_mysql_server(addr: SocketAddr, db: Arc<Database>) -> Result<()> {
 /// Runs the PostgreSQL wire protocol listener.
 async fn run_pgwire_server(
     addr: SocketAddr,
-    factory: Arc<motion_server::pgwire_handler::MotionPgWireFactory>,
+    pool: Arc<motion_server::connection::SessionPool>,
 ) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     loop {
         let (socket, peer) = listener.accept().await?;
         debug!("pgwire connection from {}", peer);
-        let f = factory.clone();
+        let lease = pool.acquire().await;
+        let f = motion_server::pgwire_handler::MotionPgWireFactory::from_lease(lease);
         tokio::spawn(async move {
             if let Err(e) = pgwire::tokio::process_socket(socket, None, f).await {
                 error!("pgwire connection error from {}: {}", peer, e);

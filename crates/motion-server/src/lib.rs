@@ -46,7 +46,7 @@ pub mod database;
 /// gRPC service implementation (placeholder).
 pub mod grpc;
 
-/// Connection pool (placeholder).
+/// Bounded server-side session pool.
 pub mod connection;
 
 /// Request routing (placeholder).
