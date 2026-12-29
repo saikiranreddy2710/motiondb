@@ -186,6 +186,46 @@ impl Expr {
                 expr: Box::new(Expr::from_sql_ast(*expr)?),
             }),
             sql_ast::Expr::Function(func) => Ok(Expr::Function(FunctionCall::from_sql_ast(func)?)),
+            sql_ast::Expr::JsonAccess {
+                left,
+                operator,
+                right,
+            } => {
+                let name = match operator {
+                    sql_ast::JsonOperator::Arrow => "JSON_GET",
+                    sql_ast::JsonOperator::LongArrow => "JSON_GET_TEXT",
+                    sql_ast::JsonOperator::AtArrow => "JSON_CONTAINS",
+                    _ => return Err(ParseError::Unsupported(format!("JSON operator {operator}"))),
+                };
+                Ok(Expr::Function(FunctionCall::new(
+                    name,
+                    vec![Self::from_sql_ast(*left)?, Self::from_sql_ast(*right)?],
+                )))
+            }
+            sql_ast::Expr::Position { expr, r#in } => Ok(Expr::Function(FunctionCall::new(
+                "POSITION",
+                vec![Self::from_sql_ast(*expr)?, Self::from_sql_ast(*r#in)?],
+            ))),
+            sql_ast::Expr::Trim {
+                expr,
+                trim_where,
+                trim_what,
+                trim_characters,
+            } => {
+                let name = match trim_where {
+                    Some(sql_ast::TrimWhereField::Leading) => "LTRIM",
+                    Some(sql_ast::TrimWhereField::Trailing) => "RTRIM",
+                    _ => "TRIM",
+                };
+                let mut args = vec![Self::from_sql_ast(*expr)?];
+                if let Some(chars) = trim_what {
+                    args.push(Self::from_sql_ast(*chars)?);
+                }
+                for chars in trim_characters.unwrap_or_default() {
+                    args.push(Self::from_sql_ast(chars)?);
+                }
+                Ok(Expr::Function(FunctionCall::new(name, args)))
+            }
             sql_ast::Expr::Cast {
                 expr, data_type, ..
             } => Ok(Expr::Cast {

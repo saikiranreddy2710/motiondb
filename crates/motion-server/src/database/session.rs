@@ -2098,7 +2098,12 @@ impl Session {
                     for (i, expr) in value_row.iter().enumerate() {
                         if i < column_order.len() {
                             let col_idx = column_order[i];
-                            let val = self.eval_literal(expr)?;
+                            let val = match expr {
+                                Expr::Cast { .. } | Expr::Function(_) => {
+                                    self.eval_expr(&Row::new(vec![]), expr, &Schema::empty())?
+                                }
+                                _ => self.eval_literal(expr)?,
+                            };
 
                             // Auto-coerce string values to vectors for VECTOR columns
                             let val = if matches!(
@@ -2539,7 +2544,9 @@ impl Session {
         let statement = &self.resolve_subqueries_in_statement(statement)?;
 
         // ── Result cache lookup (only outside transactions) ─────
-        let cache_key = if !self.in_transaction() {
+        // UUID generation must run again even when the query plan is reused.
+        let generates_uuid = sql.to_ascii_lowercase().contains("gen_random_uuid");
+        let cache_key = if !self.in_transaction() && !generates_uuid {
             let key = ResultCacheKey::new(sql, &[&self.current_database]);
             if let Some(cached) = self.result_cache.get(&key) {
                 // Cache hit - return the cached result directly
@@ -3382,8 +3389,16 @@ impl Session {
         row: &Row,
         table_info: &motion_sql::storage::TableInfo,
     ) -> DatabaseResult<()> {
-        // NOT NULL enforcement
+        use motion_sql::parser::DataType;
+
         for (i, field) in table_info.schema.fields().iter().enumerate() {
+            if matches!(field.data_type, DataType::Json | DataType::Jsonb) {
+                if let Some(value) = row.get(i) {
+                    value.cast(&field.data_type).map_err(|err| {
+                        DatabaseError::ExecutionError(format!("column '{}': {err}", field.name()))
+                    })?;
+                }
+            }
             if !field.nullable {
                 if let Some(val) = row.get(i) {
                     if val.is_null() {
@@ -7014,6 +7029,177 @@ mod tests {
         session
             .execute("INSERT INTO orders VALUES (102, 2, 75)")
             .unwrap();
+    }
+
+    #[test]
+    fn test_json_operators_sql() {
+        let mut session = create_session();
+        session
+            .execute("CREATE TABLE docs (id INT PRIMARY KEY, data JSONB)")
+            .unwrap();
+        session
+            .execute(
+                r#"INSERT INTO docs VALUES
+                (1, '{"name":"Ada","tags":["db","sql"],"meta":{"ok":true},"n":null}'),
+                (2, '{"name":"Ada","meta":{"ok":false}}'::jsonb), (3, NULL)"#,
+            )
+            .unwrap();
+        let StatementResult::Query(qr) = session
+            .execute(
+                r#"SELECT data->'name', data->>'name', data->'tags'->>0,
+                          data->'tags'->>-1, data->'n', data->>'n', data->'missing',
+                          data->'meta'->>'ok'
+                   FROM docs WHERE data->>'name' = 'Ada'
+                   AND data @> '{"meta":{"ok":true}}'::jsonb"#,
+            )
+            .unwrap()
+        else {
+            panic!("expected query result");
+        };
+        assert_eq!(qr.total_rows, 1);
+        let rows = qr.rows();
+        let expected = [
+            Value::string("\"Ada\""),
+            Value::string("Ada"),
+            Value::string("db"),
+            Value::string("sql"),
+            Value::string("null"),
+            Value::Null,
+            Value::Null,
+            Value::string("true"),
+        ];
+        for (i, value) in expected.iter().enumerate() {
+            assert_eq!(rows[0].get(i), Some(value), "column {i}");
+        }
+        let StatementResult::Query(qr) = session
+            .execute("SELECT data->'tags'->>9, data @> '{}' FROM docs WHERE id = 3")
+            .unwrap()
+        else {
+            panic!("expected query result");
+        };
+        assert_eq!(qr.rows()[0].get(0), Some(&Value::Null));
+        assert_eq!(qr.rows()[0].get(1), Some(&Value::Null));
+        assert!(session.execute("SELECT 'bad'::json->>'key'").is_err());
+        assert!(session
+            .execute("INSERT INTO docs VALUES (4, 'bad')")
+            .is_err());
+        assert!(session
+            .execute("UPDATE docs SET data = 'bad' WHERE id = 2")
+            .is_err());
+        let StatementResult::Query(qr) =
+            session.execute(r#"SELECT '{"k":42}'::json->>'k'"#).unwrap()
+        else {
+            panic!("expected query result");
+        };
+        assert_eq!(qr.rows()[0].get(0), Some(&Value::string("42")));
+    }
+
+    #[test]
+    fn test_gen_random_uuid_fresh_per_query_and_row() {
+        let mut session = create_session();
+        let StatementResult::Query(qr) = session.execute("SELECT gen_random_uuid()").unwrap()
+        else {
+            panic!("expected query result");
+        };
+        assert_eq!(qr.total_rows, 1);
+        assert!(session.execute("SELECT gen_random_uuid(1)").is_err());
+        session
+            .execute("CREATE TABLE ids (id INT PRIMARY KEY)")
+            .unwrap();
+        session.execute("INSERT INTO ids VALUES (1), (2)").unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let StatementResult::Query(qr) = session
+                .execute("SELECT GEN_RANDOM_UUID() FROM ids")
+                .unwrap()
+            else {
+                panic!("expected query result");
+            };
+            assert_eq!(qr.total_rows, 2);
+            for row in qr.rows() {
+                let Some(Value::String(uuid)) = row.get(0) else {
+                    panic!("expected UUID string");
+                };
+                assert_eq!(uuid.len(), 36);
+                for (i, byte) in uuid.bytes().enumerate() {
+                    match i {
+                        8 | 13 | 18 | 23 => assert_eq!(byte, b'-'),
+                        14 => assert_eq!(byte, b'4'),
+                        19 => assert!(matches!(byte, b'8' | b'9' | b'a' | b'b')),
+                        _ => assert!(byte.is_ascii_hexdigit()),
+                    }
+                }
+                assert!(seen.insert(uuid.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn test_string_agg_sql() {
+        let mut session = create_session();
+        session
+            .execute("CREATE TABLE labels (id INT PRIMARY KEY, label TEXT)")
+            .unwrap();
+        session
+            .execute("INSERT INTO labels VALUES (1, 'a'), (2, NULL), (3, 'a')")
+            .unwrap();
+        for (expr, expected) in [
+            ("STRING_AGG(label, ' / ')", "a / a"),
+            ("STRING_AGG(DISTINCT label, '|')", "a"),
+            ("STRING_AGG(label, NULL)", "aa"),
+        ] {
+            let StatementResult::Query(qr) = session
+                .execute(&format!("SELECT {expr} AS combined FROM labels"))
+                .unwrap()
+            else {
+                panic!("expected query result");
+            };
+            assert_eq!(
+                qr.rows()[0].get(0),
+                Some(&Value::string(expected)),
+                "{expr}"
+            );
+        }
+        assert!(session
+            .execute("SELECT STRING_AGG(label) FROM labels")
+            .is_err());
+    }
+
+    #[test]
+    fn test_string_functions_sql() {
+        let mut session = create_session();
+        session.execute("CREATE TABLE words (word TEXT)").unwrap();
+        session
+            .execute("INSERT INTO words VALUES ('xxéabcxx')")
+            .unwrap();
+        let StatementResult::Query(qr) = session
+            .execute(
+                "SELECT TRIM(BOTH 'x' FROM word) AS cleaned,
+                        TRIM(LEADING 'x' FROM word) AS left_only,
+                        TRIM(TRAILING 'x' FROM word) AS right_only,
+                        POSITION('a' IN word) AS idx,
+                        STRPOS(word, 'a') AS idx2,
+                        REPLACE(word, 'x', '') AS replaced,
+                        TRIM(' abc ') AS plain FROM words",
+            )
+            .unwrap()
+        else {
+            panic!("expected query result");
+        };
+        let expected = [
+            Value::string("éabc"),
+            Value::string("éabcxx"),
+            Value::string("xxéabc"),
+            Value::Int(4),
+            Value::Int(4),
+            Value::string("éabc"),
+            Value::string("abc"),
+        ];
+        assert_eq!(qr.total_rows, 1);
+        let rows = qr.rows();
+        for (i, value) in expected.iter().enumerate() {
+            assert_eq!(rows[0].get(i), Some(value), "column {i}");
+        }
     }
 
     #[test]

@@ -690,6 +690,12 @@ fn scalar_function_data_type(
     match name.to_lowercase().as_str() {
         "upper" | "lower" | "trim" | "concat" | "substring" | "substr" => Some(DataType::Text),
         "length" | "char_length" => Some(DataType::BigInt),
+        "position" | "strpos" => Some(DataType::Int),
+        "json_get" => Some(DataType::Json),
+        "json_get_text" => Some(DataType::Text),
+        "json_contains" => Some(DataType::Boolean),
+        "gen_random_uuid" => Some(DataType::Uuid),
+        "btrim" | "ltrim" | "rtrim" | "replace" => Some(DataType::Text),
         "abs" | "ceil" | "ceiling" | "floor" => Some(DataType::BigInt),
         "round" | "sqrt" | "power" | "pow" => Some(DataType::Double),
         "coalesce" => args.first().and_then(|a| a.data_type(schema)),
