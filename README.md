@@ -197,7 +197,7 @@ cargo test -p motion-security
 cargo test -p motion-sql test_select_where
 ```
 
-The Waves 3–4 development snapshot passed 1,249 tests locally, with 23 ignored. Run `cargo test -p motion-server --test wave4` to exercise the PostgreSQL socket with `tokio-postgres`.
+The Waves 3–4 development snapshot passed 1,250 tests locally, with 23 ignored. Run `cargo test -p motion-server --test wave4` to exercise the PostgreSQL socket with `tokio-postgres`.
 
 ## Configuration
 

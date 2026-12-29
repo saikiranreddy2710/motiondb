@@ -141,6 +141,44 @@ async fn copy_protocol_round_trip_and_atomic_failure() {
 }
 
 #[tokio::test]
+async fn text_copy_preserves_escapes_and_obeys_savepoints() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let client = connect(SessionPool::new(
+            Arc::new(Database::open_memory().unwrap()),
+            1,
+        ))
+        .await;
+        client
+            .batch_execute(
+                "CREATE TABLE logs (id INT PRIMARY KEY, msg TEXT); BEGIN; SAVEPOINT load",
+            )
+            .await
+            .unwrap();
+        let sink = client.copy_in("COPY logs FROM STDIN").await.unwrap();
+        tokio::pin!(sink);
+        sink.as_mut()
+            .send(Bytes::from_static(b"1\tone\\ttwo\n2\t\\N\n"))
+            .await
+            .unwrap();
+        assert_eq!(sink.as_mut().finish().await.unwrap(), 2);
+        let query = client
+            .prepare("SELECT id, msg FROM logs ORDER BY id")
+            .await
+            .unwrap();
+        let rows = client.query(&query, &[]).await.unwrap();
+        assert_eq!(rows[0].get::<_, String>(1), "one\ttwo");
+        assert_eq!(rows[1].get::<_, Option<String>>(1), None);
+        client
+            .batch_execute("ROLLBACK TO load; COMMIT")
+            .await
+            .unwrap();
+        assert!(client.query(&query, &[]).await.unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn binary_copy_round_trip() {
     use tokio_postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutStream};
     use tokio_postgres::types::Type;
