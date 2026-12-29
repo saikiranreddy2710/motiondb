@@ -99,7 +99,10 @@ impl RecordBatch {
             .map(|(values, field)| Column::new(field.data_type.clone(), values))
             .collect();
 
-        Self::new(schema, columns)
+        let mut batch = Self::new(schema, columns)?;
+        // A zero-column relation has no first column from which to infer its length.
+        batch.num_rows = rows.len();
+        Ok(batch)
     }
 
     /// Returns the schema of this batch.

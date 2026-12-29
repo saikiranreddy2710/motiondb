@@ -292,6 +292,14 @@ impl Value {
                 .to_string_value()
                 .map(Value::String)
                 .ok_or_else(|| "Cannot cast to string".to_string()),
+            DataType::Json | DataType::Jsonb => {
+                let Value::String(text) = self else {
+                    return Err("Expected JSON text".into());
+                };
+                serde_json::from_str::<serde_json::Value>(text)
+                    .map_err(|err| format!("Invalid JSON: {err}"))?;
+                Ok(self.clone())
+            }
             DataType::Vector(_) => match self {
                 Value::String(s) => {
                     Value::parse_vector(s).map_err(|e| format!("Cannot cast to vector: {}", e))

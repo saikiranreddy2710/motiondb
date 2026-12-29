@@ -329,6 +329,12 @@ fn scalar_function_return_type(name: &str) -> DataType {
     match name.to_lowercase().as_str() {
         "upper" | "lower" | "trim" | "concat" | "substring" | "substr" => DataType::Text,
         "length" | "char_length" => DataType::BigInt,
+        "position" | "strpos" => DataType::Int,
+        "json_get" => DataType::Json,
+        "json_get_text" => DataType::Text,
+        "json_contains" => DataType::Boolean,
+        "gen_random_uuid" => DataType::Uuid,
+        "btrim" | "ltrim" | "rtrim" | "replace" => DataType::Text,
         "abs" | "ceil" | "ceiling" | "floor" => DataType::BigInt,
         "round" | "sqrt" | "power" | "pow" => DataType::Double,
         // Vector functions

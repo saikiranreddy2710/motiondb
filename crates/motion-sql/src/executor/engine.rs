@@ -350,6 +350,10 @@ impl QueryExecutor {
                 Ok(Box::new(ValuesExec::new(schema, rows)))
             }
 
+            PhysicalOperator::Empty(empty) if empty.produce_one_row => {
+                // SELECT without FROM evaluates expressions once over a zero-column row.
+                Ok(Box::new(ValuesExec::new(empty.schema.clone(), vec![vec![]])))
+            }
             PhysicalOperator::Empty(empty) => Ok(Box::new(EmptyExec::new(empty.schema.clone()))),
 
             PhysicalOperator::SetOperation(setop) => {

@@ -687,8 +687,11 @@ fn has_aggregate_in_chain(op: &Arc<LogicalOperator>) -> bool {
 /// Find a matching column in the schema for an expression.
 /// This is used to map aggregate function calls to their output columns.
 fn find_matching_column(expr: &AstExpr, schema: &Schema) -> Option<LogicalExpr> {
-    // Get the output name of the expression
-    let expr_name = get_expr_output_name(expr)?;
+    // Use the same naming rules as the aggregate schema, including literal delimiters.
+    let expr_name = match expr {
+        AstExpr::Column(_) | AstExpr::Function(_) => build_expr(expr, schema).ok()?.output_name(),
+        _ => return None,
+    };
 
     // Look for a column with this name in the schema
     for field in schema.fields() {
@@ -697,47 +700,7 @@ fn find_matching_column(expr: &AstExpr, schema: &Schema) -> Option<LogicalExpr> 
         }
     }
 
-    // Also try just the simple name for aggregate functions
-    if let AstExpr::Function(f) = expr {
-        let agg_name = format_aggregate_name(&f.name, &f.args, f.distinct);
-        for field in schema.fields() {
-            if field.column.name == agg_name {
-                return Some(LogicalExpr::Column(field.column.clone()));
-            }
-        }
-    }
-
     None
-}
-
-/// Get the output name for an AST expression.
-fn get_expr_output_name(expr: &AstExpr) -> Option<String> {
-    match expr {
-        AstExpr::Column(col_ref) => Some(col_ref.column.clone()),
-        AstExpr::Function(f) => Some(format_aggregate_name(&f.name, &f.args, f.distinct)),
-        _ => None,
-    }
-}
-
-/// Format the name of an aggregate function for matching.
-fn format_aggregate_name(name: &str, args: &[AstExpr], distinct: bool) -> String {
-    let args_str = if args.is_empty() || args.iter().any(|a| matches!(a, AstExpr::Wildcard)) {
-        "*".to_string()
-    } else {
-        args.iter()
-            .filter_map(|a| match a {
-                AstExpr::Column(col_ref) => Some(col_ref.column.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    if distinct {
-        format!("{}(DISTINCT {})", name.to_uppercase(), args_str)
-    } else {
-        format!("{}({})", name.to_uppercase(), args_str)
-    }
 }
 
 /// Build an expression for HAVING clause, mapping aggregate functions to column references.
@@ -751,7 +714,7 @@ fn build_having_expr(expr: &AstExpr, schema: &Schema) -> PlanResult<LogicalExpr>
             } else {
                 Err(PlanError::ColumnNotFound(format!(
                     "Aggregate function {} not found in GROUP BY output",
-                    format_aggregate_name(&f.name, &f.args, f.distinct)
+                    build_expr(expr, schema)?.output_name()
                 )))
             }
         }
@@ -997,6 +960,12 @@ fn build_expr(expr: &AstExpr, schema: &Schema) -> PlanResult<LogicalExpr> {
                 })
             } else if is_aggregate_function(&func.name) {
                 let agg_func = convert_aggregate_func(&func.name)?;
+
+                if matches!(agg_func, AggregateFunc::StringAgg) && args.len() != 2 {
+                    return Err(PlanError::TypeError(
+                        "STRING_AGG expects a value and a delimiter".into(),
+                    ));
+                }
 
                 // Handle COUNT(*) specially - convert to CountStar with no args
                 let (agg_func, args) =

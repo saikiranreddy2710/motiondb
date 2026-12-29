@@ -145,7 +145,12 @@ impl TableStore {
         // Build a temporary row with just the primary key values
         // to encode the key
         let mut temp_row_values = vec![Value::Null; self.info.schema.len()];
-        for (i, &pk_idx) in self.info.primary_key.iter().enumerate() {
+        let indices = if self.info.primary_key.is_empty() && !temp_row_values.is_empty() {
+            &[0][..]
+        } else {
+            &self.info.primary_key
+        };
+        for (i, &pk_idx) in indices.iter().enumerate() {
             if i < key_values.len() {
                 temp_row_values[pk_idx] = key_values[i].clone();
             }

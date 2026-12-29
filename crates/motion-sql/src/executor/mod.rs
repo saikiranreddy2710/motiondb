@@ -40,6 +40,7 @@
 mod batch;
 mod engine;
 mod evaluator;
+mod json;
 mod operators;
 mod row;
 mod value;

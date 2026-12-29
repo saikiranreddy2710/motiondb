@@ -28,6 +28,9 @@ use super::engine::Database;
 use super::error::{DatabaseError, DatabaseResult};
 use super::result::{ExecuteResult, StatementResult};
 
+mod transactions;
+pub(super) use transactions::LockManager;
+
 /// Unique session identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId(u64);
@@ -117,6 +120,9 @@ pub struct Session {
     current_txn: Option<TxnId>,
     /// Undo log for the current transaction (reversed on ROLLBACK).
     undo_log: Vec<UndoEntry>,
+    savepoints: Vec<(String, usize, usize)>,
+    held: Vec<transactions::RowKey>,
+    cache_epoch: u64,
     /// Reference to the database engine (for multi-database).
     database: Arc<Database>,
     /// Current database name for this session.
@@ -155,6 +161,9 @@ impl Session {
             config,
             current_txn: None,
             undo_log: Vec::new(),
+            savepoints: Vec::new(),
+            held: Vec::new(),
+            cache_epoch: 0,
             database,
             current_database,
             variables: HashMap::new(),
@@ -184,6 +193,9 @@ impl Session {
             config,
             current_txn: None,
             undo_log: Vec::new(),
+            savepoints: Vec::new(),
+            held: Vec::new(),
+            cache_epoch: 0,
             database,
             current_database,
             variables: HashMap::new(),
@@ -289,6 +301,8 @@ impl Session {
         }
 
         // Discard undo log — changes are now permanent
+        self.savepoints.clear();
+        self.release_locks(0);
         self.undo_log.clear();
         self.current_txn = None;
         self.state = SessionState::Idle;
@@ -305,24 +319,8 @@ impl Session {
             return Ok(());
         }
 
-        // Replay undo log in reverse to undo all changes
-        let undo_entries: Vec<UndoEntry> = self.undo_log.drain(..).rev().collect();
-        for entry in undo_entries {
-            match entry {
-                UndoEntry::Insert { table, pk_values } => {
-                    // Undo INSERT by deleting the row
-                    let _ = self.storage().execute_delete(&table, &pk_values);
-                }
-                UndoEntry::Delete { table, old_row } => {
-                    // Undo DELETE by re-inserting the old row
-                    let _ = self.storage().execute_insert(&table, vec![old_row]);
-                }
-                UndoEntry::Update { table, old_row } => {
-                    // Undo UPDATE by restoring the old row
-                    let _ = self.storage().execute_update(&table, old_row);
-                }
-            }
-        }
+        self.revert(0, 0)?;
+        self.savepoints.clear();
 
         self.current_txn = None;
         self.state = SessionState::Idle;
@@ -411,15 +409,7 @@ impl Session {
                 .trim_end_matches(';')
                 .to_string();
             if !table_name.is_empty() {
-                if let Some(store) = self.storage().get_table(&table_name) {
-                    store.clear();
-                    return Ok(StatementResult::ddl("TRUNCATE TABLE"));
-                } else {
-                    return Err(DatabaseError::ExecutionError(format!(
-                        "table \"{}\" does not exist",
-                        table_name
-                    )));
-                }
+                return self.truncate(&table_name);
             }
         }
 
@@ -451,16 +441,43 @@ impl Session {
         }
 
         // Log slow queries
-        let slow_threshold = self.config.slow_query_threshold_ms;
-
-        // Parse the SQL
         let statement = Parser::parse_one(sql)?;
+        self.execute_parsed(&statement, sql, start)
+    }
+
+    pub(crate) fn reset_for_pool(&mut self) -> DatabaseResult<()> {
+        self.rollback()?;
+        self.variables.clear();
+        self.current_database = super::DEFAULT_DATABASE_NAME.to_owned();
+        self.identity = Identity::system();
+        self.plan_cache.clear();
+        self.result_cache.clear();
+        self.state = SessionState::Idle;
+        Ok(())
+    }
+
+    pub(crate) fn execute_bound(
+        &mut self,
+        statement: &Statement,
+        sql: &str,
+    ) -> DatabaseResult<StatementResult> {
+        self.statement_count += 1;
+        self.execute_parsed(statement, sql, Instant::now())
+    }
+
+    fn execute_parsed(
+        &mut self,
+        statement: &Statement,
+        sql: &str,
+        start: Instant,
+    ) -> DatabaseResult<StatementResult> {
+        let slow_threshold = self.config.slow_query_threshold_ms;
 
         // Authorize the statement before execution
         self.authorize_statement(&statement)?;
 
         // Execute based on statement type
-        let result = self.execute_statement(&statement, sql, start);
+        let result = self.run_statement(&statement, sql, start);
 
         // Slow query logging
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -1026,6 +1043,16 @@ impl Session {
                             self.identity.username, db, table
                         )));
                     }
+                    if select.row_lock.is_some()
+                        && !self
+                            .authorizer
+                            .check_table(&self.identity, db, table, Privilege::Update)
+                            .is_allowed()
+                    {
+                        return Err(DatabaseError::AuthorizationError(
+                            "locking SELECT requires UPDATE privilege".into(),
+                        ));
+                    }
                 }
                 // If no FROM tables (e.g. SELECT 1), allow
                 if tables.is_empty() && !select.from.is_empty() {
@@ -1133,6 +1160,9 @@ impl Session {
             Statement::Begin
             | Statement::Commit
             | Statement::Rollback
+            | Statement::Savepoint(_)
+            | Statement::RollbackTo(_)
+            | Statement::Release(_)
             | Statement::ShowTables
             | Statement::ShowDatabases
             | Statement::DescribeTable(_)
@@ -1234,7 +1264,7 @@ impl Session {
             // Authorize before execution
             self.authorize_statement(statement)?;
 
-            let result = self.execute_statement(statement, sql, start);
+            let result = self.run_statement(statement, &format!("{statement:?}"), start);
 
             // Audit each statement
             let success = result.is_ok();
@@ -1274,6 +1304,9 @@ impl Session {
             Statement::Rollback => {
                 self.rollback()?;
                 Ok(StatementResult::transaction("ROLLBACK"))
+            }
+            Statement::Savepoint(_) | Statement::RollbackTo(_) | Statement::Release(_) => {
+                self.checkpoint(statement)
             }
 
             // DDL - invalidate plan cache and result cache when schema changes
@@ -1353,6 +1386,11 @@ impl Session {
                 Ok(StatementResult::ddl("DROP DATABASE"))
             }
             Statement::UseDatabase(name) => {
+                if self.in_transaction() {
+                    return Err(DatabaseError::TransactionError(
+                        "cannot switch database during a transaction".into(),
+                    ));
+                }
                 // Verify the database exists before switching
                 let existing = self.database.list_databases();
                 if !existing.iter().any(|db| db == name) {
@@ -1851,7 +1889,9 @@ impl Session {
                     let old_rows = {
                         let store = self.storage().get_table(table_name).ok_or_else(|| {
                             DatabaseError::StorageError(
-                                motion_sql::storage::StorageError::TableNotFound(table_name.clone()),
+                                motion_sql::storage::StorageError::TableNotFound(
+                                    table_name.clone(),
+                                ),
                             )
                         })?;
                         store.scan_all().map_err(DatabaseError::StorageError)?
@@ -2098,7 +2138,12 @@ impl Session {
                     for (i, expr) in value_row.iter().enumerate() {
                         if i < column_order.len() {
                             let col_idx = column_order[i];
-                            let val = self.eval_literal(expr)?;
+                            let val = match expr {
+                                Expr::Cast { .. } | Expr::Function(_) => {
+                                    self.eval_expr(&Row::new(vec![]), expr, &Schema::empty())?
+                                }
+                                _ => self.eval_literal(expr)?,
+                            };
 
                             // Auto-coerce string values to vectors for VECTOR columns
                             let val = if matches!(
@@ -2217,73 +2262,80 @@ impl Session {
         }
 
         // Handle ON CONFLICT clause
+        for row in &rows {
+            self.lock_row(table_name, &table_info, row, true)?;
+        }
+        let mut written = Vec::with_capacity(rows.len());
         let on_conflict = &insert.on_conflict;
-        let count = if on_conflict.is_some() {
-            let mut inserted = 0u64;
-            for row in &rows {
-                match self.storage().execute_insert(table_name, vec![row.clone()]) {
-                    Ok(n) => inserted += n,
-                    Err(motion_sql::storage::StorageError::PrimaryKeyViolation(_)) => {
-                        match on_conflict.as_ref().unwrap().action {
-                            motion_sql::parser::ConflictAction::DoNothing => {
-                                // Skip this row silently
-                                continue;
-                            }
-                            motion_sql::parser::ConflictAction::DoUpdate(ref assignments) => {
-                                // Update the existing row with the assignment expressions
-                                let pk_vals: Vec<Value> = table_info
-                                    .primary_key
-                                    .iter()
-                                    .map(|&i| row.get(i).cloned().unwrap_or(Value::Null))
-                                    .collect();
-                                // Build a simple WHERE clause matching PK
-                                let pk_col = table_info
-                                    .primary_key
-                                    .first()
-                                    .and_then(|&i| table_info.schema.field(i))
-                                    .map(|f| f.name().to_string())
-                                    .unwrap_or_default();
-                                let pk_val = pk_vals.first().cloned().unwrap_or(Value::Null);
-
-                                // Build SET assignments and execute as UPDATE
-                                let set_parts: Vec<String> = assignments
-                                    .iter()
-                                    .map(|a| format!("{} = {:?}", a.column.column, a.value))
-                                    .collect();
-                                let update_sql = format!(
-                                    "UPDATE {} SET {} WHERE {} = {}",
-                                    table_name,
-                                    set_parts.join(", "),
-                                    pk_col,
-                                    pk_val,
+        for row in &rows {
+            match self.storage().execute_insert(table_name, vec![row.clone()]) {
+                Ok(_) => {
+                    written.push(row.clone());
+                    self.undo_log.push(UndoEntry::Insert {
+                        table: table_name.clone(),
+                        pk_values: Self::row_key(&table_info, row),
+                    });
+                }
+                Err(motion_sql::storage::StorageError::PrimaryKeyViolation(_))
+                    if on_conflict.is_some() =>
+                {
+                    match on_conflict.as_ref().unwrap().action {
+                        motion_sql::parser::ConflictAction::DoNothing => {
+                            // Skip this row silently
+                            continue;
+                        }
+                        motion_sql::parser::ConflictAction::DoUpdate(ref assignments) => {
+                            // Update the existing row with the assignment expressions
+                            let pk_vals = Self::row_key(&table_info, row);
+                            let old = self
+                                .storage()
+                                .get_by_key(table_name, &pk_vals)?
+                                .ok_or_else(|| {
+                                    DatabaseError::ExecutionError("missing conflicting row".into())
+                                })?;
+                            let mut new = old.clone();
+                            for a in assignments {
+                                let index = table_info
+                                    .schema
+                                    .index_of(&a.column.column)
+                                    .ok_or_else(|| {
+                                        DatabaseError::ExecutionError(
+                                            "unknown assignment column".into(),
+                                        )
+                                    })?;
+                                let input = if matches!(&a.value, Expr::Column(c) if c.table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("excluded")))
+                                {
+                                    row
+                                } else {
+                                    &old
+                                };
+                                new.set(
+                                    index,
+                                    self.eval_expr(input, &a.value, &table_info.schema)?,
                                 );
-                                let _ = self.execute(&update_sql);
-                                inserted += 1;
                             }
+                            self.validate_row(&new, &table_info)?;
+                            self.validate_unique(&new, table_name, &table_info, Some(&pk_vals))?;
+                            if Self::row_key(&table_info, &new) != pk_vals {
+                                return Err(DatabaseError::ExecutionError(
+                                    "primary key change unsupported".into(),
+                                ));
+                            }
+                            self.storage().execute_update(table_name, new.clone())?;
+                            self.sync_hnsw_update(table_name, &table_info, &old, &new);
+                            self.undo_log.push(UndoEntry::Update {
+                                table: table_name.clone(),
+                                old_row: old,
+                            });
+                            written.push(new);
                         }
                     }
-                    Err(e) => return Err(DatabaseError::StorageError(e)),
                 }
-            }
-            inserted
-        } else {
-            self.storage().execute_insert(table_name, rows.clone())?
-        };
-
-        // Record undo entries for transaction rollback
-        if self.in_transaction() {
-            for row in &rows {
-                let pk_values: Vec<Value> = table_info
-                    .primary_key
-                    .iter()
-                    .map(|&i| row.get(i).cloned().unwrap_or(Value::Null))
-                    .collect();
-                self.undo_log.push(UndoEntry::Insert {
-                    table: table_name.to_string(),
-                    pk_values,
-                });
+                Err(e) => return Err(DatabaseError::StorageError(e)),
             }
         }
+        rows = written;
+        let count = rows.len() as u64;
 
         // Populate any HNSW vector indexes for this table
         let vim = self.database.vector_index_manager();
@@ -2376,6 +2428,12 @@ impl Session {
             self.validate_unique(&new_row, table_name, &table_info, Some(&pk_vals))?;
 
             // Update the row
+            self.lock_row(table_name, &table_info, &row, true)?;
+            if Self::row_key(&table_info, &row) != Self::row_key(&table_info, &new_row) {
+                return Err(DatabaseError::ExecutionError(
+                    "primary key change unsupported".into(),
+                ));
+            }
             if self.storage().execute_update(table_name, new_row.clone())? {
                 // Record undo entry before sync
                 if self.in_transaction() {
@@ -2417,11 +2475,6 @@ impl Session {
         let batches = self.storage().execute_scan(table_name)?;
         let all_rows: Vec<Row> = batches.iter().flat_map(|b| b.rows()).collect();
 
-        let pk_col_names = table_info.primary_key_columns();
-        let pk_col_indices: Vec<usize> = pk_col_names
-            .iter()
-            .filter_map(|name| table_info.schema.index_of(name))
-            .collect();
         let mut deleted_count = 0u64;
         let mut deleted_rows = Vec::new();
 
@@ -2434,11 +2487,9 @@ impl Session {
             }
 
             // Get primary key values
-            let key_values: Vec<Value> = pk_col_indices
-                .iter()
-                .map(|&i| row.get(i).cloned().unwrap_or(Value::Null))
-                .collect();
+            let key_values = Self::row_key(&table_info, &row);
 
+            self.lock_row(table_name, &table_info, &row, true)?;
             if self.storage().execute_delete(table_name, &key_values)? {
                 // Record undo entry for rollback
                 if self.in_transaction() {
@@ -2539,7 +2590,9 @@ impl Session {
         let statement = &self.resolve_subqueries_in_statement(statement)?;
 
         // ── Result cache lookup (only outside transactions) ─────
-        let cache_key = if !self.in_transaction() {
+        // UUID generation must run again even when the query plan is reused.
+        let generates_uuid = sql.to_ascii_lowercase().contains("gen_random_uuid");
+        let cache_key = if !self.in_transaction() && !generates_uuid {
             let key = ResultCacheKey::new(sql, &[&self.current_database]);
             if let Some(cached) = self.result_cache.get(&key) {
                 // Cache hit - return the cached result directly
@@ -3124,7 +3177,10 @@ impl Session {
 
         // Check for nested loop joins (potentially expensive)
         let nl_joins = plan.find_operators(|op| {
-            matches!(op, motion_sql::physical::PhysicalOperator::NestedLoopJoin(_))
+            matches!(
+                op,
+                motion_sql::physical::PhysicalOperator::NestedLoopJoin(_)
+            )
         });
         for op in &nl_joins {
             if let motion_sql::physical::PhysicalOperator::NestedLoopJoin(join) = op {
@@ -3382,8 +3438,16 @@ impl Session {
         row: &Row,
         table_info: &motion_sql::storage::TableInfo,
     ) -> DatabaseResult<()> {
-        // NOT NULL enforcement
+        use motion_sql::parser::DataType;
+
         for (i, field) in table_info.schema.fields().iter().enumerate() {
+            if matches!(field.data_type, DataType::Json | DataType::Jsonb) {
+                if let Some(value) = row.get(i) {
+                    value.cast(&field.data_type).map_err(|err| {
+                        DatabaseError::ExecutionError(format!("column '{}': {err}", field.name()))
+                    })?;
+                }
+            }
             if !field.nullable {
                 if let Some(val) = row.get(i) {
                     if val.is_null() {
@@ -4029,6 +4093,7 @@ impl Session {
         if self.current_txn.is_some() {
             let _ = self.rollback();
         }
+        self.release_locks(0);
         self.state = SessionState::Closed;
     }
 }
@@ -7014,6 +7079,177 @@ mod tests {
         session
             .execute("INSERT INTO orders VALUES (102, 2, 75)")
             .unwrap();
+    }
+
+    #[test]
+    fn test_json_operators_sql() {
+        let mut session = create_session();
+        session
+            .execute("CREATE TABLE docs (id INT PRIMARY KEY, data JSONB)")
+            .unwrap();
+        session
+            .execute(
+                r#"INSERT INTO docs VALUES
+                (1, '{"name":"Ada","tags":["db","sql"],"meta":{"ok":true},"n":null}'),
+                (2, '{"name":"Ada","meta":{"ok":false}}'::jsonb), (3, NULL)"#,
+            )
+            .unwrap();
+        let StatementResult::Query(qr) = session
+            .execute(
+                r#"SELECT data->'name', data->>'name', data->'tags'->>0,
+                          data->'tags'->>-1, data->'n', data->>'n', data->'missing',
+                          data->'meta'->>'ok'
+                   FROM docs WHERE data->>'name' = 'Ada'
+                   AND data @> '{"meta":{"ok":true}}'::jsonb"#,
+            )
+            .unwrap()
+        else {
+            panic!("expected query result");
+        };
+        assert_eq!(qr.total_rows, 1);
+        let rows = qr.rows();
+        let expected = [
+            Value::string("\"Ada\""),
+            Value::string("Ada"),
+            Value::string("db"),
+            Value::string("sql"),
+            Value::string("null"),
+            Value::Null,
+            Value::Null,
+            Value::string("true"),
+        ];
+        for (i, value) in expected.iter().enumerate() {
+            assert_eq!(rows[0].get(i), Some(value), "column {i}");
+        }
+        let StatementResult::Query(qr) = session
+            .execute("SELECT data->'tags'->>9, data @> '{}' FROM docs WHERE id = 3")
+            .unwrap()
+        else {
+            panic!("expected query result");
+        };
+        assert_eq!(qr.rows()[0].get(0), Some(&Value::Null));
+        assert_eq!(qr.rows()[0].get(1), Some(&Value::Null));
+        assert!(session.execute("SELECT 'bad'::json->>'key'").is_err());
+        assert!(session
+            .execute("INSERT INTO docs VALUES (4, 'bad')")
+            .is_err());
+        assert!(session
+            .execute("UPDATE docs SET data = 'bad' WHERE id = 2")
+            .is_err());
+        let StatementResult::Query(qr) =
+            session.execute(r#"SELECT '{"k":42}'::json->>'k'"#).unwrap()
+        else {
+            panic!("expected query result");
+        };
+        assert_eq!(qr.rows()[0].get(0), Some(&Value::string("42")));
+    }
+
+    #[test]
+    fn test_gen_random_uuid_fresh_per_query_and_row() {
+        let mut session = create_session();
+        let StatementResult::Query(qr) = session.execute("SELECT gen_random_uuid()").unwrap()
+        else {
+            panic!("expected query result");
+        };
+        assert_eq!(qr.total_rows, 1);
+        assert!(session.execute("SELECT gen_random_uuid(1)").is_err());
+        session
+            .execute("CREATE TABLE ids (id INT PRIMARY KEY)")
+            .unwrap();
+        session.execute("INSERT INTO ids VALUES (1), (2)").unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let StatementResult::Query(qr) = session
+                .execute("SELECT GEN_RANDOM_UUID() FROM ids")
+                .unwrap()
+            else {
+                panic!("expected query result");
+            };
+            assert_eq!(qr.total_rows, 2);
+            for row in qr.rows() {
+                let Some(Value::String(uuid)) = row.get(0) else {
+                    panic!("expected UUID string");
+                };
+                assert_eq!(uuid.len(), 36);
+                for (i, byte) in uuid.bytes().enumerate() {
+                    match i {
+                        8 | 13 | 18 | 23 => assert_eq!(byte, b'-'),
+                        14 => assert_eq!(byte, b'4'),
+                        19 => assert!(matches!(byte, b'8' | b'9' | b'a' | b'b')),
+                        _ => assert!(byte.is_ascii_hexdigit()),
+                    }
+                }
+                assert!(seen.insert(uuid.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn test_string_agg_sql() {
+        let mut session = create_session();
+        session
+            .execute("CREATE TABLE labels (id INT PRIMARY KEY, label TEXT)")
+            .unwrap();
+        session
+            .execute("INSERT INTO labels VALUES (1, 'a'), (2, NULL), (3, 'a')")
+            .unwrap();
+        for (expr, expected) in [
+            ("STRING_AGG(label, ' / ')", "a / a"),
+            ("STRING_AGG(DISTINCT label, '|')", "a"),
+            ("STRING_AGG(label, NULL)", "aa"),
+        ] {
+            let StatementResult::Query(qr) = session
+                .execute(&format!("SELECT {expr} AS combined FROM labels"))
+                .unwrap()
+            else {
+                panic!("expected query result");
+            };
+            assert_eq!(
+                qr.rows()[0].get(0),
+                Some(&Value::string(expected)),
+                "{expr}"
+            );
+        }
+        assert!(session
+            .execute("SELECT STRING_AGG(label) FROM labels")
+            .is_err());
+    }
+
+    #[test]
+    fn test_string_functions_sql() {
+        let mut session = create_session();
+        session.execute("CREATE TABLE words (word TEXT)").unwrap();
+        session
+            .execute("INSERT INTO words VALUES ('xxéabcxx')")
+            .unwrap();
+        let StatementResult::Query(qr) = session
+            .execute(
+                "SELECT TRIM(BOTH 'x' FROM word) AS cleaned,
+                        TRIM(LEADING 'x' FROM word) AS left_only,
+                        TRIM(TRAILING 'x' FROM word) AS right_only,
+                        POSITION('a' IN word) AS idx,
+                        STRPOS(word, 'a') AS idx2,
+                        REPLACE(word, 'x', '') AS replaced,
+                        TRIM(' abc ') AS plain FROM words",
+            )
+            .unwrap()
+        else {
+            panic!("expected query result");
+        };
+        let expected = [
+            Value::string("éabc"),
+            Value::string("éabcxx"),
+            Value::string("xxéabc"),
+            Value::Int(4),
+            Value::Int(4),
+            Value::string("éabc"),
+            Value::string("abc"),
+        ];
+        assert_eq!(qr.total_rows, 1);
+        let rows = qr.rows();
+        for (i, value) in expected.iter().enumerate() {
+            assert_eq!(rows[0].get(i), Some(value), "column {i}");
+        }
     }
 
     #[test]

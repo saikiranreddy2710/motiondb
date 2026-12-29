@@ -386,6 +386,7 @@ fn evaluate_case(
 /// Evaluates a scalar function by name and arguments.
 pub fn evaluate_scalar_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     match name.to_lowercase().as_str() {
+        op @ ("json_get" | "json_get_text" | "json_contains") => super::json::evaluate(op, args),
         // String functions
         "upper" => {
             if args.is_empty() || args[0].is_null() {
@@ -435,13 +436,6 @@ pub fn evaluate_scalar_function(name: &str, args: &[Value]) -> Result<Value, Eva
                 s.chars().skip(start_idx).collect()
             };
             Ok(Value::String(result))
-        }
-        "trim" => {
-            if args.is_empty() || args[0].is_null() {
-                return Ok(Value::Null);
-            }
-            let s = args[0].to_string_value().unwrap_or_default();
-            Ok(Value::String(s.trim().to_string()))
         }
 
         // Numeric functions
@@ -775,43 +769,59 @@ pub fn evaluate_scalar_function(name: &str, args: &[Value]) -> Result<Value, Eva
         }
 
         // ── Additional string functions ─────────────────────────────
-        "trim" | "btrim" => {
-            if args.is_empty() || args[0].is_null() {
+        op @ ("trim" | "btrim" | "ltrim" | "rtrim") => {
+            if !(1..=2).contains(&args.len()) {
+                return Err(EvalError::InvalidArgument(format!(
+                    "{op} expects 1 or 2 arguments"
+                )));
+            }
+            if args.iter().any(Value::is_null) {
                 return Ok(Value::Null);
             }
             let s = args[0].to_string_value().unwrap_or_default();
-            Ok(Value::String(s.trim().to_string()))
-        }
-        "ltrim" => {
-            if args.is_empty() || args[0].is_null() {
-                return Ok(Value::Null);
-            }
-            let s = args[0].to_string_value().unwrap_or_default();
-            Ok(Value::String(s.trim_start().to_string()))
-        }
-        "rtrim" => {
-            if args.is_empty() || args[0].is_null() {
-                return Ok(Value::Null);
-            }
-            let s = args[0].to_string_value().unwrap_or_default();
-            Ok(Value::String(s.trim_end().to_string()))
+            let chars = args.get(1).and_then(Value::to_string_value);
+            let matches = |c: char| chars.as_deref().unwrap_or(" ").contains(c);
+            let result = match op {
+                "ltrim" => s.trim_start_matches(matches),
+                "rtrim" => s.trim_end_matches(matches),
+                _ => s.trim_matches(matches),
+            };
+            Ok(Value::String(result.to_owned()))
         }
         "replace" => {
-            if args.len() < 3 || args[0].is_null() {
+            if args.len() != 3 {
+                return Err(EvalError::InvalidArgument(
+                    "replace expects 3 arguments".into(),
+                ));
+            }
+            if args.iter().any(Value::is_null) {
                 return Ok(Value::Null);
             }
             let s = args[0].to_string_value().unwrap_or_default();
             let from = args[1].to_string_value().unwrap_or_default();
+            if from.is_empty() {
+                return Ok(Value::String(s));
+            }
             let to = args[2].to_string_value().unwrap_or_default();
             Ok(Value::String(s.replace(&from, &to)))
         }
-        "position" | "strpos" => {
-            if args.len() < 2 || args[0].is_null() {
+        op @ ("position" | "strpos") => {
+            if args.len() != 2 {
+                return Err(EvalError::InvalidArgument(format!(
+                    "{op} expects 2 arguments"
+                )));
+            }
+            if args.iter().any(Value::is_null) {
                 return Ok(Value::Null);
             }
-            let haystack = args[0].to_string_value().unwrap_or_default();
-            let needle = args[1].to_string_value().unwrap_or_default();
-            let pos = haystack.find(&needle).map(|i| i + 1).unwrap_or(0);
+            // POSITION(needle IN text) and STRPOS(text, needle) reverse the arguments.
+            let (text, search) = if op == "position" { (1, 0) } else { (0, 1) };
+            let haystack = args[text].to_string_value().unwrap_or_default();
+            let needle = args[search].to_string_value().unwrap_or_default();
+            let pos = haystack
+                .find(&needle)
+                .map(|i| haystack[..i].chars().count() + 1)
+                .unwrap_or(0);
             Ok(Value::Int(pos as i32))
         }
         "split_part" => {
@@ -923,6 +933,11 @@ pub fn evaluate_scalar_function(name: &str, args: &[Value]) -> Result<Value, Eva
             Ok(min)
         }
         "gen_random_uuid" => {
+            if !args.is_empty() {
+                return Err(EvalError::InvalidArgument(
+                    "gen_random_uuid expects no arguments".into(),
+                ));
+            }
             let uuid = format!(
                 "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
                 rand::random::<u32>(),
@@ -1078,9 +1093,10 @@ enum AccumulatorState {
     BoolAnd(Option<bool>),
     BoolOr(Option<bool>),
     StringAgg {
-        values: Vec<String>,
-        separator: String,
+        output: Option<String>,
+        pairs: Option<std::collections::HashSet<(Value, Value)>>,
     },
+    ArrayAgg(Vec<String>),
 }
 
 impl Accumulator {
@@ -1097,20 +1113,18 @@ impl Accumulator {
             AggregateFunc::BoolAnd => AccumulatorState::BoolAnd(None),
             AggregateFunc::BoolOr => AccumulatorState::BoolOr(None),
             AggregateFunc::StringAgg => AccumulatorState::StringAgg {
-                values: Vec::new(),
-                separator: ",".to_string(),
+                output: None,
+                pairs: agg.distinct.then(std::collections::HashSet::new),
             },
-            AggregateFunc::ArrayAgg => AccumulatorState::StringAgg {
-                values: Vec::new(),
-                separator: ",".to_string(),
-            },
+            AggregateFunc::ArrayAgg => AccumulatorState::ArrayAgg(Vec::new()),
         };
 
-        // DISTINCT deduplication is meaningful for Count, Sum, Avg,
-        // StringAgg, and ArrayAgg. For Min/Max it's a no-op (same result),
-        // and for CountStar it can't appear syntactically, but we support
-        // all of them uniformly for correctness.
-        let seen = if agg.distinct && !matches!(agg.func, AggregateFunc::CountStar) {
+        // STRING_AGG tracks distinct (value, delimiter) pairs in its own state.
+        let seen = if agg.distinct
+            && !matches!(
+                agg.func,
+                AggregateFunc::CountStar | AggregateFunc::StringAgg
+            ) {
             Some(std::collections::HashSet::new())
         } else {
             None
@@ -1120,6 +1134,31 @@ impl Accumulator {
             func: agg.func,
             seen,
             state,
+        }
+    }
+
+    /// Appends a non-null value using the current row's delimiter.
+    pub(super) fn accumulate_string(&mut self, value: &Value, delimiter: &Value) {
+        let AccumulatorState::StringAgg { output, pairs } = &mut self.state else {
+            unreachable!("expected STRING_AGG state");
+        };
+        if value.is_null() {
+            return;
+        }
+        if let Some(pairs) = pairs {
+            if !pairs.insert((value.clone(), delimiter.clone())) {
+                return;
+            }
+        }
+        if let Some(text) = value.to_string_value() {
+            if let Some(result) = output {
+                if let Some(separator) = delimiter.to_string_value() {
+                    result.push_str(&separator);
+                }
+                result.push_str(&text);
+            } else {
+                *output = Some(text);
+            }
         }
     }
 
@@ -1179,7 +1218,10 @@ impl Accumulator {
                     *result = Some(result.unwrap_or(false) || b);
                 }
             }
-            AccumulatorState::StringAgg { values, .. } => {
+            AccumulatorState::StringAgg { .. } => {
+                self.accumulate_string(value, &Value::string(","))
+            }
+            AccumulatorState::ArrayAgg(values) => {
                 if let Some(s) = value.to_string_value() {
                     values.push(s);
                 }
@@ -1205,11 +1247,14 @@ impl Accumulator {
             AccumulatorState::Last(last) => last.clone().unwrap_or(Value::Null),
             AccumulatorState::BoolAnd(result) => result.map(Value::Boolean).unwrap_or(Value::Null),
             AccumulatorState::BoolOr(result) => result.map(Value::Boolean).unwrap_or(Value::Null),
-            AccumulatorState::StringAgg { values, separator } => {
+            AccumulatorState::StringAgg { output, .. } => {
+                output.clone().map(Value::String).unwrap_or(Value::Null)
+            }
+            AccumulatorState::ArrayAgg(values) => {
                 if values.is_empty() {
                     Value::Null
                 } else {
-                    Value::String(values.join(separator))
+                    Value::String(values.join(","))
                 }
             }
         }
@@ -1235,7 +1280,13 @@ impl Accumulator {
             AccumulatorState::Last(last) => *last = None,
             AccumulatorState::BoolAnd(result) => *result = None,
             AccumulatorState::BoolOr(result) => *result = None,
-            AccumulatorState::StringAgg { values, .. } => values.clear(),
+            AccumulatorState::StringAgg { output, pairs } => {
+                *output = None;
+                if let Some(pairs) = pairs {
+                    pairs.clear();
+                }
+            }
+            AccumulatorState::ArrayAgg(values) => values.clear(),
         }
     }
 }
@@ -1401,6 +1452,30 @@ mod tests {
         assert!(simple_like_match("hello", "h_llo"));
         assert!(!simple_like_match("hello", "world"));
         assert!(!simple_like_match("hello", "h_o"));
+    }
+
+    #[test]
+    fn test_string_functions_edge_cases() {
+        let s = Value::string("abc");
+        let empty = Value::string("");
+        for (name, args, expected) in [
+            ("trim", vec![s.clone(), Value::Null], Value::Null),
+            (
+                "btrim",
+                vec![s.clone(), Value::string("ac")],
+                Value::string("b"),
+            ),
+            ("position", vec![empty.clone(), s.clone()], Value::Int(1)),
+            ("strpos", vec![s.clone(), Value::string("x")], Value::Int(0)),
+            ("strpos", vec![s.clone(), Value::Null], Value::Null),
+            ("replace", vec![s.clone(), empty, s.clone()], s.clone()),
+            ("replace", vec![s.clone(), s, Value::Null], Value::Null),
+        ] {
+            assert_eq!(evaluate_scalar_function(name, &args).unwrap(), expected);
+        }
+        for name in ["trim", "replace", "position"] {
+            assert!(evaluate_scalar_function(name, &[]).is_err());
+        }
     }
 
     #[test]
@@ -1598,6 +1673,24 @@ mod tests {
         acc.accumulate(&Value::int(20)); // dup
 
         assert_eq!(acc.result(), Value::Double(20.0));
+    }
+
+    #[test]
+    fn test_string_agg_row_delimiters() {
+        let agg = PhysicalAggregateExpr::new(AggregateFunc::StringAgg, vec![], true, "labels");
+        let mut acc = Accumulator::new(&agg);
+        let a = Value::string("a");
+        let bar = Value::string("|");
+        acc.accumulate_string(&Value::Null, &bar);
+        assert_eq!(acc.result(), Value::Null);
+        acc.accumulate_string(&a, &Value::Null);
+        acc.accumulate_string(&a, &bar);
+        acc.accumulate_string(&a, &bar);
+        acc.accumulate_string(&Value::string("b"), &Value::Null);
+        assert_eq!(acc.result(), Value::string("a|ab"));
+        acc.reset();
+        acc.accumulate_string(&a, &bar);
+        assert_eq!(acc.result(), a);
     }
 
     #[test]

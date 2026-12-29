@@ -44,9 +44,11 @@ thiserror = { workspace = true }
 rand = { workspace = true }
 bytes = { workspace = true }
 pgwire = { workspace = true }
+sqlparser = { workspace = true, features = ["visitor"] }
 opensrv-mysql = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio-postgres = "0.7"

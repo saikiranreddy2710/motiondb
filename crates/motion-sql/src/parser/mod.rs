@@ -24,8 +24,10 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser as SqlParser;
+use sqlparser::ast::{self, JsonOperator};
+use sqlparser::dialect::{Dialect, PostgreSqlDialect};
+use sqlparser::parser::{Parser as SqlParser, ParserError};
+use sqlparser::tokenizer::Token;
 use thiserror::Error;
 
 mod expr;
@@ -35,6 +37,74 @@ mod types;
 pub use expr::*;
 pub use statement::*;
 pub use types::*;
+
+// sqlparser 0.43 consumes the entire remaining expression after a JSON operator.
+// Bind these operators left-to-right, above comparisons and below arithmetic.
+#[derive(Debug)]
+struct MotionDialect(PostgreSqlDialect);
+
+impl MotionDialect {
+    fn json_operator(parser: &SqlParser) -> Option<JsonOperator> {
+        match parser.peek_token().token {
+            Token::Arrow => Some(JsonOperator::Arrow),
+            Token::LongArrow => Some(JsonOperator::LongArrow),
+            Token::AtArrow => Some(JsonOperator::AtArrow),
+            _ => None,
+        }
+    }
+}
+
+impl Dialect for MotionDialect {
+    fn dialect(&self) -> std::any::TypeId {
+        self.0.dialect()
+    }
+
+    fn is_identifier_start(&self, ch: char) -> bool {
+        self.0.is_identifier_start(ch)
+    }
+
+    fn is_identifier_part(&self, ch: char) -> bool {
+        self.0.is_identifier_part(ch)
+    }
+
+    fn supports_filter_during_aggregation(&self) -> bool {
+        self.0.supports_filter_during_aggregation()
+    }
+
+    fn supports_group_by_expr(&self) -> bool {
+        self.0.supports_group_by_expr()
+    }
+
+    fn parse_statement(
+        &self,
+        parser: &mut SqlParser,
+    ) -> Option<Result<ast::Statement, ParserError>> {
+        self.0.parse_statement(parser)
+    }
+
+    fn get_next_precedence(&self, parser: &SqlParser) -> Option<Result<u8, ParserError>> {
+        Self::json_operator(parser).map(|_| Ok(24))
+    }
+
+    fn parse_infix(
+        &self,
+        parser: &mut SqlParser,
+        expr: &ast::Expr,
+        precedence: u8,
+    ) -> Option<Result<ast::Expr, ParserError>> {
+        let operator = Self::json_operator(parser)?;
+        parser.next_token();
+        Some(
+            parser
+                .parse_subexpr(precedence)
+                .map(|right| ast::Expr::JsonAccess {
+                    left: Box::new(expr.clone()),
+                    operator,
+                    right: Box::new(right),
+                }),
+        )
+    }
+}
 
 /// Errors that can occur during SQL parsing.
 #[derive(Debug, Error)]
@@ -79,13 +149,22 @@ pub type ParseResult<T> = Result<T, ParseError>;
 pub struct Parser;
 
 impl Parser {
+    /// Parse a single PostgreSQL statement before binding parameters.
+    pub fn template(sql: &str) -> ParseResult<ast::Statement> {
+        let mut statements = SqlParser::parse_sql(&MotionDialect(PostgreSqlDialect {}), sql)?;
+        if statements.len() != 1 {
+            return Err(ParseError::Syntax("expected one statement".into()));
+        }
+        Ok(statements.remove(0))
+    }
+
     /// Parses a SQL string into a list of statements.
     pub fn parse(sql: &str) -> ParseResult<Vec<Statement>> {
         if sql.trim().is_empty() {
             return Err(ParseError::EmptyQuery);
         }
 
-        let dialect = PostgreSqlDialect {};
+        let dialect = MotionDialect(PostgreSqlDialect {});
         let ast = SqlParser::parse_sql(&dialect, sql)?;
 
         if ast.is_empty() {
@@ -109,7 +188,7 @@ impl Parser {
 
     /// Parses a SQL expression.
     pub fn parse_expr(sql: &str) -> ParseResult<Expr> {
-        let dialect = PostgreSqlDialect {};
+        let dialect = MotionDialect(PostgreSqlDialect {});
         let mut parser = SqlParser::new(&dialect).try_with_sql(sql)?;
         let expr = parser.parse_expr()?;
         Expr::from_sql_ast(expr)

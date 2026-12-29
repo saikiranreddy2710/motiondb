@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{evaluate_expr, Accumulator, Column, EvalError, RecordBatch, Row, Value};
-use crate::logical::{Field, JoinType, Schema};
+use crate::logical::{AggregateFunc, Field, JoinType, Schema};
 use crate::parser::DataType;
 use crate::physical::{PhysicalAggregateExpr, PhysicalExpr, PhysicalSortExpr, SeqScanOperator};
 
@@ -934,7 +934,15 @@ impl HashAggregateExec {
                         accumulators[i].accumulate(&Value::int(1));
                     } else {
                         let value = evaluate_expr(&agg.args[0], &row, &input_schema)?;
-                        accumulators[i].accumulate(&value);
+                        if matches!(agg.func, AggregateFunc::StringAgg) {
+                            let delimiter = agg.args.get(1).ok_or_else(|| {
+                                EvalError::InvalidArgument("STRING_AGG requires a delimiter".into())
+                            })?;
+                            let delimiter = evaluate_expr(delimiter, &row, &input_schema)?;
+                            accumulators[i].accumulate_string(&value, &delimiter);
+                        } else {
+                            accumulators[i].accumulate(&value);
+                        }
                     }
                 }
             }

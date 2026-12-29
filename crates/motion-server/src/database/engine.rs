@@ -97,6 +97,7 @@ pub const DEFAULT_DATABASE_NAME: &str = "motiondb";
 
 /// The main database engine.
 pub struct Database {
+    pub(super) locks: super::session::LockManager,
     /// Configuration.
     config: DatabaseConfig,
     /// Per-database storage engines. Key is database name.
@@ -202,6 +203,7 @@ impl Database {
             databases: RwLock::new(databases),
             wal,
             sessions: RwLock::new(HashMap::new()),
+            locks: Default::default(),
             next_session_id: AtomicU64::new(1),
             total_sessions: AtomicU64::new(0),
             started_at: Instant::now(),

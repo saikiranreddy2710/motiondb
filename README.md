@@ -4,7 +4,7 @@ A database written in Rust, combining high performance, ACID reliability, enhanc
 
 ## What is this?
 
-MotionDB is a modern distributed database built from scratch. It combines the ACID guarantees of traditional SQL databases with horizontal scalability, a Zero Trust security model, and foundations for AI-native workloads (vector search, learned indexes).
+MotionDB is an experimental Rust database for exploring SQL execution, storage, distributed consensus, and vector search. The current server uses undo logs and row locks. Full MVCC isolation and crash recovery still need verification.
 
 The goal: understand how databases really work under the hood -- not just the theory, but the actual implementation details that make them fast, reliable, and secure.
 
@@ -30,16 +30,37 @@ The goal: understand how databases really work under the hood -- not just the th
 - Leader leases to reduce read latency
 
 ### SQL Query Engine
-- Hand-written SQL parser (no parser generators)
+- PostgreSQL syntax via `sqlparser`, converted to MotionDB expressions
+- `TRIM`, `POSITION`, `REPLACE`, and `STRING_AGG` with per-row delimiters
+- Text-backed JSON and JSONB with `->`, `->>` and `@>`; UUID v4 generation with `gen_random_uuid()`
 - Cost-based query optimizer with rule-based rewrites
 - Vectorized execution using a pull-based iterator model
 - Query plan caching for repeated queries
 - Result caching with automatic invalidation on DML/DDL
 
 ### Transactions
-- MVCC for snapshot isolation
-- Two-phase locking with deadlock detection
-- Serializable isolation level support
+- `BEGIN`, `COMMIT`, and `ROLLBACK` with undo logging for inserts, updates, and deletes
+- Nested `SAVEPOINT`, `ROLLBACK TO`, and `RELEASE SAVEPOINT`
+- Single-table `SELECT ... FOR UPDATE` and `FOR SHARE`, with optional `NOWAIT`. Conflicting writes wait up to two seconds. Ordinary reads can see uncommitted changes.
+
+### PostgreSQL connections
+
+Use the PostgreSQL listener (default port 5431) only on a trusted local network. It currently uses a no-authentication startup handler with system privileges. The gRPC authentication and TLS settings do not protect this listener.
+
+Each socket leases a session from a pool bounded by `--max-connections`. Disconnecting rolls back any open transaction. The extended protocol caches up to 100 parsed templates per connection and binds parameters as typed expression values.
+
+```sql
+CREATE TABLE events (id INT PRIMARY KEY, payload JSONB);
+INSERT INTO events VALUES (1, '{"status":"new"}');
+BEGIN;
+SELECT payload->>'status' FROM events WHERE id = 1 FOR UPDATE;
+SAVEPOINT before_edit;
+UPDATE events SET payload = '{"status":"sent"}' WHERE id = 1;
+ROLLBACK TO before_edit;
+COMMIT;
+```
+
+Use `COPY events FROM STDIN WITH (FORMAT csv, HEADER true)` or `COPY events TO STDOUT` through a PostgreSQL client. Text, CSV, and binary transfers use the client connection. Each import buffers up to 16 MiB and 100,000 rows. Binary COPY supports booleans, 16/32/64-bit integers, floats, text, blobs, JSON, and JSONB.
 
 ### Security (Zero Trust)
 - **Authentication**: PBKDF2-HMAC-SHA256 password hashing (600,000 iterations), API keys with O(1) reverse-index lookup, HMAC-SHA256 JWT tokens with constant-time signature verification
@@ -176,7 +197,7 @@ cargo test -p motion-security
 cargo test -p motion-sql test_select_where
 ```
 
-Currently at **1216+ passing tests** across 19 crates.
+The Waves 3–4 development snapshot passed 1,250 tests locally, with 23 ignored. Run `cargo test -p motion-server --test wave4` to exercise the PostgreSQL socket with `tokio-postgres`.
 
 ## Configuration
 

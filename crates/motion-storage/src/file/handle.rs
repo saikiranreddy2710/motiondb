@@ -275,7 +275,7 @@ mod tests {
         // Read back
         {
             let file = manager.open_read(&path).await.unwrap();
-            let mut buf = vec![0u8; 15];
+            let mut buf = vec![0u8; 16];
             file.read_exact_at(&mut buf, 0).await.unwrap();
             assert_eq!(&buf, b"Hello, MotionDB!");
         }
