@@ -1071,6 +1071,16 @@ impl Session {
         let db = &self.current_database;
 
         let decision = match statement {
+            Statement::Permissions { .. } => {
+                if !self.identity.is_superuser()
+                    || self.identity.method == motion_security::authn::AuthMethod::System
+                {
+                    return Err(DatabaseError::AuthorizationError(
+                        "GRANT and REVOKE require an authenticated superuser".into(),
+                    ));
+                }
+                motion_security::AccessDecision::Allow
+            }
             // SELECT / SET OPERATION requires Select privilege on all referenced tables
             Statement::Select(select) => {
                 let tables = Self::extract_table_names_from_statement(statement);
@@ -1258,6 +1268,7 @@ impl Session {
     /// Map a statement to its audit action category.
     fn statement_audit_action(statement: &Statement) -> AuditAction {
         match statement {
+            Statement::Permissions { .. } => AuditAction::PermissionChange,
             Statement::Select(_)
             | Statement::SetOperation { .. }
             | Statement::ShowTables
@@ -1280,6 +1291,7 @@ impl Session {
     /// Extract the target object name for audit logging.
     fn statement_target(statement: &Statement) -> Option<String> {
         match statement {
+            Statement::Permissions { table, .. } => Some(table.clone()),
             Statement::Vacuum { table, .. } | Statement::Analyze(table) => table.clone(),
             Statement::Select(_) => None,
             Statement::Insert(insert) => Some(insert.table.table.clone()),
@@ -1350,6 +1362,45 @@ impl Session {
     ) -> DatabaseResult<StatementResult> {
         match statement {
             // Transaction control
+            Statement::Permissions {
+                grant,
+                table,
+                roles,
+                privileges,
+            } => {
+                use motion_sql::parser::TablePrivilege;
+                if self.in_transaction() {
+                    return Err(DatabaseError::TransactionError(
+                        "permission changes are not transactional".into(),
+                    ));
+                }
+                if !self.storage().table_exists(table) {
+                    return Err(
+                        motion_sql::storage::StorageError::TableNotFound(table.clone()).into(),
+                    );
+                }
+                let perms = privileges
+                    .iter()
+                    .map(|p| motion_security::authz::Permission::Table {
+                        database: self.current_database.clone(),
+                        table: table.clone(),
+                        privilege: match p {
+                            TablePrivilege::Select => Privilege::Select,
+                            TablePrivilege::Insert => Privilege::Insert,
+                            TablePrivilege::Update => Privilege::Update,
+                            TablePrivilege::Delete => Privilege::Delete,
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                self.authorizer
+                    .change_grants(&self.identity, roles, &perms, *grant)
+                    .map_err(DatabaseError::AuthorizationError)?;
+                Ok(StatementResult::ddl(if *grant {
+                    "GRANT"
+                } else {
+                    "REVOKE"
+                }))
+            }
             Statement::Begin => {
                 self.begin()?;
                 Ok(StatementResult::transaction("BEGIN"))
@@ -7178,6 +7229,57 @@ mod tests {
         session
             .execute("INSERT INTO orders VALUES (102, 2, 75)")
             .unwrap();
+    }
+
+    #[test]
+    fn sql_grants_are_authorized_atomic_and_revocable() {
+        use crate::database::DatabaseConfig;
+        use motion_security::{authn::AuthMethod, authz::Role};
+        let db = Arc::new(
+            Database::open(DatabaseConfig {
+                authz_enabled: true,
+                ..DatabaseConfig::in_memory()
+            })
+            .unwrap(),
+        );
+        db.execute("CREATE TABLE items (id INT PRIMARY KEY)")
+            .unwrap();
+        db.authorizer().create_role(Role::new("reader")).unwrap();
+        let mut admin = Session::new(
+            SessionId::new(90),
+            db.clone(),
+            "motiondb".into(),
+            SessionConfig::default(),
+        );
+        let mut reader = Session::new(
+            SessionId::new(91),
+            db,
+            "motiondb".into(),
+            SessionConfig::default(),
+        );
+        let mut user = Identity::system();
+        user.method = AuthMethod::Password;
+        user.username = "admin".into();
+        admin.set_identity(user.clone());
+        user.roles = vec!["reader".into()];
+        user.username = "alice".into();
+        reader.set_identity(user);
+        let grant = "GRANT SELECT, INSERT ON TABLE items TO reader";
+        assert!(reader.execute(grant).is_err());
+        assert!(admin
+            .execute("GRANT SELECT ON items TO reader, missing")
+            .is_err());
+        assert!(reader.execute("SELECT * FROM items").is_err());
+        admin.execute(grant).unwrap();
+        reader.execute("INSERT INTO items VALUES (1)").unwrap();
+        reader.execute("SELECT * FROM items").unwrap();
+        admin.execute("REVOKE SELECT ON items FROM reader").unwrap();
+        assert!(reader.execute("SELECT * FROM items").is_err());
+        reader.execute("INSERT INTO items VALUES (2)").unwrap();
+        admin
+            .execute("REVOKE ALL PRIVILEGES ON items FROM reader")
+            .unwrap();
+        assert!(reader.execute("INSERT INTO items VALUES (3)").is_err());
     }
 
     #[test]
