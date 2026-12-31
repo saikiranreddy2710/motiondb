@@ -6,6 +6,54 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_postgres::NoTls;
 
+#[test]
+fn archived_sql_commits_respect_rollback_and_restart() {
+    use motion_server::database::DatabaseConfig;
+    use motion_wal::{reader::WalReader, RecordType, WalConfig};
+    let temp = tempfile::tempdir().unwrap();
+    let archive = temp.path().join("archive");
+    let mut config = DatabaseConfig::with_path(temp.path().to_string_lossy().to_string());
+    config.wal_archive_dir = Some(archive.clone());
+    {
+        let db = Arc::new(Database::open(config.clone()).unwrap());
+        db.execute_batch(
+            "CREATE TABLE items (id INT PRIMARY KEY, title TEXT);
+            BEGIN; INSERT INTO items VALUES (1,'kept');
+            INSERT INTO items VALUES (3,'temporary'); DELETE FROM items WHERE id=3; SAVEPOINT s;
+            INSERT INTO items VALUES (2,'discard'); ROLLBACK TO s; COMMIT;
+            BEGIN; DELETE FROM items WHERE id=1; ROLLBACK;
+            UPDATE items SET title='new' WHERE id=1",
+        )
+        .unwrap();
+        db.try_close().unwrap();
+    }
+    {
+        let db = Arc::new(Database::open(config).unwrap());
+        db.execute("DELETE FROM items WHERE id=1").unwrap();
+        db.try_close().unwrap();
+    }
+    let mut reader = WalReader::new(Arc::new(WalConfig::new(archive)));
+    reader.open_all_segments().unwrap();
+    let kinds: Vec<_> = reader
+        .iter()
+        .map(|r| r.unwrap().header.record_type)
+        .collect();
+    use RecordType::*;
+    assert_eq!(
+        kinds,
+        vec![
+            SegmentHeader,
+            Insert,
+            Commit,
+            Update,
+            Commit,
+            SegmentHeader,
+            Delete,
+            Commit
+        ]
+    );
+}
+
 #[tokio::test]
 async fn live_statement_statistics() {
     let db = Arc::new(Database::open_memory().unwrap());

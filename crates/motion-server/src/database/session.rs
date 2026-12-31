@@ -29,6 +29,7 @@ use super::error::{DatabaseError, DatabaseResult};
 use super::result::{ExecuteResult, StatementResult};
 use super::statements;
 
+mod journal;
 mod transactions;
 pub(super) use transactions::LockManager;
 
@@ -302,6 +303,7 @@ impl Session {
             ));
         }
 
+        self.journal_commit()?;
         // Discard undo log — changes are now permanent
         self.savepoints.clear();
         self.release_locks(0);
@@ -2781,7 +2783,7 @@ impl Session {
             executor
                 .register_table_from_rows(
                     statements::VIEW,
-                    statements::metadata().schema.into(),
+                    statements::metadata().schema,
                     rows,
                 )
                 .map_err(DatabaseError::ExecutionError)?;

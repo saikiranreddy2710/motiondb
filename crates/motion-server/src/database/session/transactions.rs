@@ -278,7 +278,10 @@ impl Session {
                     db.locks.epoch.fetch_add(1, Ordering::Release);
                 }
                 if implicit {
-                    self.commit()?;
+                    if let Err(e) = self.commit() {
+                        self.rollback()?;
+                        return Err(e);
+                    }
                 }
                 return result;
             }

@@ -86,6 +86,10 @@ struct Args {
     #[arg(long, value_name = "DIR", env = "MOTION_WAL_DIR")]
     wal_dir: Option<PathBuf>,
 
+    /// Archive completed WAL segments in this directory
+    #[arg(long, value_name = "DIR", env = "MOTION_WAL_ARCHIVE_DIR")]
+    wal_archive_dir: Option<PathBuf>,
+
     /// Enable authentication (creates default admin user on first start)
     #[arg(long, env = "MOTION_AUTH")]
     auth: bool,
@@ -185,6 +189,9 @@ fn load_config(args: &Args) -> Result<ServerConfig> {
     if let Some(dir) = &args.wal_dir {
         config.wal_dir = Some(dir.clone());
     }
+    if let Some(dir) = &args.wal_archive_dir {
+        config.wal_archive_dir = Some(dir.clone());
+    }
 
     // Raft configuration
     if args.raft {
@@ -235,6 +242,8 @@ async fn run_server(config: ServerConfig) -> Result<()> {
 
     // Wire auth settings from ServerConfig → DatabaseConfig
     db_config.auth_enabled = config.auth_enabled;
+    db_config.wal_dir = config.wal_dir.clone();
+    db_config.wal_archive_dir = config.wal_archive_dir.clone();
     db_config.authz_enabled = config.auth_enabled; // enable RBAC when auth is on
 
     let db = Database::open(db_config).context("Failed to open database")?;
@@ -385,6 +394,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         warn!("Closing {} active sessions", stats.active_sessions);
     }
 
+    db.try_close().context("Failed to flush database or archive WAL")?;
     info!("Server stopped. Goodbye!");
     Ok(())
 }

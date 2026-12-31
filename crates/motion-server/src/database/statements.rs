@@ -64,7 +64,7 @@ pub(super) fn shapes(sql: &str) -> Vec<String> {
                 text.push_str(&word);
                 if text.len() > 2048 {
                     text = text.chars().take(512).collect();
-                    text.push_str("…");
+                    text.push('…');
                     break;
                 }
             }
