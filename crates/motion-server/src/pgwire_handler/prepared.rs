@@ -115,6 +115,7 @@ impl PreparedCache {
                 catalog.add_table(TableMeta::new(name, (*info.schema).clone()));
             }
         }
+        catalog.add_table(crate::database::statements::metadata());
         let plan = build_plan(&stmt, &catalog).map_err(pg_error)?;
         check_formats(format, plan.schema().fields().len())?;
         Ok(plan

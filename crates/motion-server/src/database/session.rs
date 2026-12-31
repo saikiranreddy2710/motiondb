@@ -27,6 +27,7 @@ use motion_sql::storage::{StorageEngine, TableInfo};
 use super::engine::Database;
 use super::error::{DatabaseError, DatabaseResult};
 use super::result::{ExecuteResult, StatementResult};
+use super::statements;
 
 mod transactions;
 pub(super) use transactions::LockManager;
@@ -342,7 +343,10 @@ impl Session {
 
         // Handle virtual schema queries (information_schema, pg_catalog)
         let sql_lower = sql.to_lowercase();
-        if sql_lower.contains("information_schema.") || sql_lower.contains("pg_catalog.") {
+        if sql_lower.contains("information_schema.")
+            || (sql_lower.contains("pg_catalog.")
+                && !sql_lower.contains("pg_catalog.pg_stat_statements"))
+        {
             return self.execute_virtual_schema(sql, &sql_lower, start);
         }
 
@@ -481,6 +485,7 @@ impl Session {
 
         // Execute based on statement type
         let result = self.run_statement(&statement, sql, start);
+        self.measure(statement, &result, start, || statements::shapes(sql).pop());
 
         // Slow query logging
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -1024,6 +1029,40 @@ impl Session {
         StatementResult::Query(result)
     }
 
+    fn measure(
+        &self,
+        stmt: &Statement,
+        result: &DatabaseResult<StatementResult>,
+        start: Instant,
+        shape: impl FnOnce() -> Option<String>,
+    ) {
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if matches!(
+            stmt,
+            Statement::Select(_)
+                | Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::SetOperation { .. }
+        ) && !Self::extract_table_names_from_statement(stmt)
+            .iter()
+            .any(|t| t == statements::VIEW)
+        {
+            if let Some(query) = shape() {
+                self.database.statements.record(
+                    &self.current_database,
+                    &self.identity.username,
+                    query,
+                    ms,
+                    result
+                        .as_ref()
+                        .ok()
+                        .map(|s| s.rows_affected().unwrap_or_default()),
+                );
+            }
+        }
+    }
+
     /// Checks whether the current identity is authorized to execute the given statement.
     ///
     /// Maps each SQL statement type to the required privilege and calls the authorizer.
@@ -1037,6 +1076,9 @@ impl Session {
                 let tables = Self::extract_table_names_from_statement(statement);
                 // Check all referenced tables; deny if any fails
                 for table in &tables {
+                    if table == statements::VIEW && select.row_lock.is_none() {
+                        continue;
+                    }
                     let d =
                         self.authorizer
                             .check_table(&self.identity, db, table, Privilege::Select);
@@ -1267,6 +1309,7 @@ impl Session {
     /// Each statement is individually authorized and audited, same as `execute()`.
     pub fn execute_batch(&mut self, sql: &str) -> DatabaseResult<Vec<StatementResult>> {
         let statements = Parser::parse(sql)?;
+        let mut shapes = statements::shapes(sql).into_iter();
 
         let mut results = Vec::with_capacity(statements.len());
         for statement in &statements {
@@ -1277,6 +1320,8 @@ impl Session {
             self.authorize_statement(statement)?;
 
             let result = self.run_statement(statement, &format!("{statement:?}"), start);
+            let shape = shapes.next();
+            self.measure(statement, &result, start, || shape);
 
             // Audit each statement
             let success = result.is_ok();
@@ -1323,6 +1368,9 @@ impl Session {
 
             // DDL - invalidate plan cache and result cache when schema changes
             Statement::CreateTable(create) => {
+                if create.name.table.eq_ignore_ascii_case(statements::VIEW) {
+                    return Err(DatabaseError::ExecutionError("reserved system view".into()));
+                }
                 self.plan_cache.clear();
                 self.result_cache.clear();
                 self.execute_create_table(create)
@@ -2601,7 +2649,10 @@ impl Session {
         // ── Result cache lookup (only outside transactions) ─────
         // UUID generation must run again even when the query plan is reused.
         let generates_uuid = sql.to_ascii_lowercase().contains("gen_random_uuid");
-        let cache_key = if !self.in_transaction() && !generates_uuid {
+        let show_stats = Self::extract_table_names(statement)
+            .iter()
+            .any(|t| t == statements::VIEW);
+        let cache_key = if !self.in_transaction() && !generates_uuid && !show_stats {
             let key = ResultCacheKey::new(sql, &[&self.current_database]);
             if let Some(cached) = self.result_cache.get(&key) {
                 // Cache hit - return the cached result directly
@@ -2640,6 +2691,9 @@ impl Session {
                 }
             }
 
+            if show_stats {
+                catalog.add_table(statements::metadata());
+            }
             // Build logical plan
             let logical_plan = build_plan(statement, &catalog)
                 .map_err(|e| DatabaseError::PlanError(e.to_string()))?;
@@ -2668,6 +2722,19 @@ impl Session {
         let mut executor =
             motion_sql::executor::QueryExecutor::new(ctx).with_storage(self.storage());
 
+        if show_stats {
+            let rows = self
+                .database
+                .statements
+                .snapshot(&self.current_database, &self.identity.username);
+            executor
+                .register_table_from_rows(
+                    statements::VIEW,
+                    statements::metadata().schema.into(),
+                    rows,
+                )
+                .map_err(DatabaseError::ExecutionError)?;
+        }
         // Materialize CTEs: execute each CTE query and register results
         // as virtual tables so the main query can reference them via SeqScan.
         if let Statement::Select(select) = statement {
