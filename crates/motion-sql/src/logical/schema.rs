@@ -127,12 +127,25 @@ impl fmt::Display for Field {
 
 /// Schema describes the columns output by a plan node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredSchema")]
 pub struct Schema {
     /// Fields in the schema.
     fields: Vec<Field>,
     /// Index by column name for fast lookup.
     #[serde(skip)]
     index: HashMap<String, usize>,
+}
+
+#[derive(Deserialize)]
+struct StoredSchema {
+    fields: Vec<Field>,
+}
+
+impl From<StoredSchema> for Schema {
+    fn from(stored: StoredSchema) -> Self {
+        // The lookup map is derived, so it is omitted from the disk format.
+        Self::new(stored.fields)
+    }
 }
 
 impl Schema {

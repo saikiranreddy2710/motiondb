@@ -28,6 +28,10 @@ pub struct DatabaseConfig {
     pub session_config: SessionConfig,
     /// Enable write-ahead logging.
     pub wal_enabled: bool,
+    /// Override the live WAL directory.
+    pub wal_dir: Option<PathBuf>,
+    /// Enable SQL transaction logging and sealed segment archiving.
+    pub wal_archive_dir: Option<PathBuf>,
     /// WAL sync mode (0=none, 1=normal, 2=full).
     pub wal_sync_mode: u8,
     /// Whether authentication is enforced (false = permissive mode).
@@ -47,6 +51,8 @@ impl Default for DatabaseConfig {
             max_sessions: 1000,
             session_config: SessionConfig::default(),
             wal_enabled: true,
+            wal_dir: None,
+            wal_archive_dir: None,
             wal_sync_mode: 1,
             auth_enabled: false,
             authz_enabled: false,
@@ -97,13 +103,18 @@ pub const DEFAULT_DATABASE_NAME: &str = "motiondb";
 
 /// The main database engine.
 pub struct Database {
+    pub(super) statements: super::statements::Statements,
+    // Explicit transactions apply changes eagerly. Block maintenance until
+    // their undo logs have been resolved, and serialize BEGIN with maintenance.
+    pub(super) active_transactions: parking_lot::Mutex<usize>,
     pub(super) locks: super::session::LockManager,
     /// Configuration.
     config: DatabaseConfig,
     /// Per-database storage engines. Key is database name.
     databases: RwLock<HashMap<String, Arc<StorageEngine>>>,
     /// Write-ahead log (if enabled). Used for default database when data_dir is set.
-    wal: Option<Arc<Wal>>,
+    pub(super) wal: Option<Arc<Wal>>,
+    pub(super) wal_commit: parking_lot::Mutex<()>,
     /// Active sessions.
     sessions: RwLock<HashMap<SessionId, Arc<RwLock<Session>>>>,
     /// Next session ID.
@@ -125,6 +136,11 @@ pub struct Database {
 impl Database {
     /// Opens a database with the given configuration.
     pub fn open(config: DatabaseConfig) -> DatabaseResult<Self> {
+        if config.wal_archive_dir.is_some() && (!config.wal_enabled || config.data_dir.is_none()) {
+            return Err(DatabaseError::InvalidState(
+                "WAL archiving requires a persistent database and WAL enabled".into(),
+            ));
+        }
         // Create storage engine — disk-backed if data_dir is set
         let storage = if let Some(ref data_dir) = config.data_dir {
             let db_dir = PathBuf::from(data_dir).join(DEFAULT_DATABASE_NAME);
@@ -138,13 +154,20 @@ impl Database {
         // Initialize WAL if enabled and data directory is specified
         let wal = if config.wal_enabled {
             if let Some(ref data_dir) = config.data_dir {
-                let wal_dir = PathBuf::from(data_dir).join("wal");
+                let wal_dir = config
+                    .wal_dir
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(data_dir).join("wal"));
                 let sync_policy = match config.wal_sync_mode {
                     0 => SyncPolicy::Never,
                     1 => SyncPolicy::GroupCommit,
                     _ => SyncPolicy::EveryWrite,
                 };
-                let wal_config = WalConfig::new(&wal_dir).with_sync_policy(sync_policy);
+                let mut wal_config = WalConfig::new(&wal_dir).with_sync_policy(sync_policy);
+                wal_config.archive_dir = config.wal_archive_dir.clone();
+                if wal_config.archive_dir.is_some() {
+                    wal_config.preallocate_segments = false;
+                }
 
                 // Try to open existing WAL or create new one
                 let wal = if wal_dir.exists() {
@@ -156,10 +179,9 @@ impl Database {
                             wal
                         }
                         Err(e) => {
-                            tracing::warn!("Failed to open WAL, creating new: {}", e);
-                            Wal::new(wal_config).map_err(|e| {
-                                DatabaseError::Internal(format!("Failed to create WAL: {}", e))
-                            })?
+                            return Err(DatabaseError::Internal(format!(
+                                "failed to open existing WAL: {e}"
+                            )))
                         }
                     }
                 } else {
@@ -202,8 +224,11 @@ impl Database {
             config,
             databases: RwLock::new(databases),
             wal,
+            wal_commit: Default::default(),
             sessions: RwLock::new(HashMap::new()),
             locks: Default::default(),
+            active_transactions: Default::default(),
+            statements: Default::default(),
             next_session_id: AtomicU64::new(1),
             total_sessions: AtomicU64::new(0),
             started_at: Instant::now(),
@@ -565,6 +590,13 @@ impl Database {
 
     /// Closes the database.
     pub fn close(&self) {
+        if let Err(e) = self.try_close() {
+            tracing::error!("database close failed: {e}");
+        }
+    }
+
+    /// Close sessions and surface any archive or storage failure to the caller.
+    pub fn try_close(&self) -> DatabaseResult<()> {
         // Close all sessions
         let session_ids: Vec<SessionId> = {
             let sessions = self.sessions.read().unwrap();
@@ -576,25 +608,20 @@ impl Database {
         }
 
         // Close WAL if enabled
-        if let Some(ref wal) = self.wal {
-            if let Err(e) = wal.sync() {
-                tracing::error!("Failed to sync WAL: {}", e);
-            }
-            if let Err(e) = wal.close() {
-                tracing::error!("Failed to close WAL: {}", e);
-            }
-        }
+        let wal_result = self.wal.as_ref().map(|wal| wal.close()).transpose();
 
         // Flush all databases to disk, then consolidate
         {
             let dbs = self.databases.read().unwrap();
             for (name, engine) in dbs.iter() {
-                if let Err(e) = engine.flush_all() {
-                    tracing::error!("Failed to flush database '{}': {}", name, e);
-                }
+                engine
+                    .flush_all()
+                    .map_err(|e| DatabaseError::Internal(format!("failed to flush {name}: {e}")))?;
                 engine.consolidate_all();
             }
         }
+        wal_result.map_err(|e| DatabaseError::Internal(format!("failed to close WAL: {e}")))?;
+        Ok(())
     }
 }
 

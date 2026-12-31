@@ -34,6 +34,27 @@ async fn connect(pool: Arc<SessionPool>) -> Client {
 }
 
 #[tokio::test]
+async fn maintenance_through_simple_and_extended_protocol() {
+    let c = connect(SessionPool::new(
+        Arc::new(Database::open_memory().unwrap()),
+        1,
+    ))
+    .await;
+    c.batch_execute(
+        "CREATE TABLE jobs (id INT PRIMARY KEY, label TEXT);
+        INSERT INTO jobs VALUES (1,'old'),(2,'delete'); VACUUM jobs;
+        UPDATE jobs SET label='new' WHERE id=1; DELETE FROM jobs WHERE id=2;
+        VACUUM ANALYZE jobs",
+    )
+    .await
+    .unwrap();
+    c.execute("ANALYZE jobs", &[]).await.unwrap();
+    c.execute("VACUUM", &[]).await.unwrap();
+    let row = c.query_one("SELECT label FROM jobs", &[]).await.unwrap();
+    assert_eq!(row.get::<_, String>(0), "new");
+}
+
+#[tokio::test]
 async fn extended_queries_and_pool_reset() {
     tokio::time::timeout(Duration::from_secs(12), async {
         let pool = SessionPool::new(Arc::new(Database::open_memory().unwrap()), 1);

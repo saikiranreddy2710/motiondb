@@ -165,13 +165,48 @@ impl Parser {
         }
 
         let dialect = MotionDialect(PostgreSqlDialect {});
-        let ast = SqlParser::parse_sql(&dialect, sql)?;
-
-        if ast.is_empty() {
+        let mut parser = SqlParser::new(&dialect).try_with_sql(sql)?;
+        let mut statements = Vec::new();
+        loop {
+            while parser.consume_token(&Token::SemiColon) {}
+            if parser.peek_token().token == Token::EOF {
+                break;
+            }
+            let keyword = |p: &SqlParser, name: &str| matches!(p.peek_token().token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(name));
+            let vacuum = keyword(&parser, "vacuum");
+            if vacuum || keyword(&parser, "analyze") {
+                parser.next_token();
+                let analyze = vacuum && keyword(&parser, "analyze");
+                if analyze {
+                    parser.next_token();
+                }
+                if keyword(&parser, "full") || keyword(&parser, "verbose") {
+                    return Err(ParseError::Syntax("unsupported maintenance option".into()));
+                }
+                let table = match parser.peek_token().token {
+                    Token::EOF | Token::SemiColon => None,
+                    Token::Word(w) if !w.value.is_empty() => {
+                        parser.next_token();
+                        Some(w.value)
+                    }
+                    _ => return Err(ParseError::Syntax("expected a table name".into())),
+                };
+                statements.push(if vacuum {
+                    Statement::Vacuum { table, analyze }
+                } else {
+                    Statement::Analyze(table)
+                });
+            } else {
+                statements.push(Statement::from_sql_ast(parser.parse_statement()?)?);
+            }
+            if !matches!(parser.peek_token().token, Token::EOF | Token::SemiColon) {
+                return Err(ParseError::Syntax("expected end of statement".into()));
+            }
+        }
+        if statements.is_empty() {
             return Err(ParseError::EmptyQuery);
         }
-
-        ast.into_iter().map(Statement::from_sql_ast).collect()
+        Ok(statements)
     }
 
     /// Parses a single SQL statement.
@@ -358,7 +393,10 @@ mod tests {
         let sql = "CREATE DATABASE IF NOT EXISTS app1";
         let stmt = Parser::parse_one(sql).unwrap();
         match &stmt {
-            Statement::CreateDatabase { name, if_not_exists } => {
+            Statement::CreateDatabase {
+                name,
+                if_not_exists,
+            } => {
                 assert_eq!(name, "app1");
                 assert!(*if_not_exists);
             }

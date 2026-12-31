@@ -82,14 +82,27 @@ impl StorageEngine {
             let mut table_map = HashMap::new();
             for info in &all_tables {
                 let sage_path = tables_dir.join(format!("{}.sage", info.name));
-                let pager = FilePager::open(&sage_path).map_err(|e| {
+                let pager = FilePager::open_checked(&sage_path).map_err(|e| {
                     StorageError::InvalidOperation(format!(
                         "failed to open pager for table '{}': {}",
                         info.name, e
                     ))
                 })?;
-                let tree = SageTree::with_pager(SageTreeConfig::default(), Box::new(pager));
-                let store = Arc::new(TableStore::with_tree(info.clone(), tree));
+                let tree = SageTree::reopen(SageTreeConfig::default(), pager).map_err(|e| {
+                    StorageError::InvalidOperation(format!("cannot restore {}: {e}", info.name))
+                })?;
+                // Older stores encoded the pre-registration id (usually 0).
+                let mut physical = info.clone();
+                if let Some(first) = tree
+                    .first()
+                    .map_err(|e| StorageError::InvalidOperation(e.to_string()))?
+                {
+                    let prefix = first.key.as_bytes().get(..8).ok_or_else(|| {
+                        StorageError::InvalidOperation("missing table key prefix".into())
+                    })?;
+                    physical.table_id = u64::from_be_bytes(prefix.try_into().unwrap());
+                }
+                let store = Arc::new(TableStore::with_tree(physical, tree));
                 table_map.insert(info.name.clone(), store);
             }
 
@@ -138,6 +151,10 @@ impl StorageEngine {
     pub fn create_table(&self, info: TableInfo) -> StorageResult<()> {
         // Register in catalog
         self.catalog.create_table(info.clone())?;
+        let info = self
+            .catalog
+            .get_table(&info.name)
+            .ok_or_else(|| StorageError::TableNotFound(info.name))?;
 
         // Create table store (disk-backed if data_dir is set)
         let store = if let Some(ref dir) = self.data_dir {

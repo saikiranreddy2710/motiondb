@@ -57,6 +57,9 @@ impl WalReader {
                         self.segments.push(Arc::new(segment));
                     }
                     Err(e) => {
+                        if self.config.archive_dir.is_some() {
+                            return Err(e);
+                        }
                         // Log error but continue with other segments
                         eprintln!("Warning: Failed to open segment {:?}: {}", path, e);
                     }

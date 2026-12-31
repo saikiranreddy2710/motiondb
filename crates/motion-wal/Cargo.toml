@@ -17,8 +17,9 @@ memmap2 = { workspace = true }
 thiserror = { workspace = true }
 bitflags = { workspace = true }
 
-[dev-dependencies]
 tempfile = { workspace = true }
+
+[dev-dependencies]
 criterion = { workspace = true }
 
 # Benchmarks will be added in Phase 1

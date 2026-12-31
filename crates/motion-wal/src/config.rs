@@ -34,6 +34,8 @@ impl Default for SyncPolicy {
 /// Configuration for the Write-Ahead Log.
 #[derive(Debug, Clone)]
 pub struct WalConfig {
+    /// Directory for immutable copies of completed segments, if enabled.
+    pub archive_dir: Option<PathBuf>,
     /// Directory where WAL segments are stored.
     pub dir: PathBuf,
 
@@ -72,6 +74,7 @@ impl Default for WalConfig {
     fn default() -> Self {
         Self {
             dir: PathBuf::from("data/wal"),
+            archive_dir: None,
             segment_size: DEFAULT_WAL_SEGMENT_SIZE,
             max_record_size: MAX_WAL_RECORD_SIZE,
             sync_policy: SyncPolicy::default(),

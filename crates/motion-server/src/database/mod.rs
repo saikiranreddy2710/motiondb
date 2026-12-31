@@ -68,6 +68,7 @@ mod error;
 pub mod raft_sm;
 mod result;
 mod session;
+pub(crate) mod statements;
 mod vector_index;
 
 pub use engine::{Database, DatabaseConfig, DatabaseStats, DEFAULT_DATABASE_NAME};

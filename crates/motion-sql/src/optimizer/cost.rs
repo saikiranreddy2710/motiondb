@@ -262,10 +262,47 @@ impl SimpleCostModel {
     }
 }
 
+// Estimate equality under a uniform distribution of non-null values.
+fn analyzed_fraction(expr: &crate::logical::LogicalExpr, stats: &Statistics) -> Option<f64> {
+    use crate::logical::{BinaryOp as Op, LogicalExpr::*};
+    match expr {
+        BinaryOp {
+            left,
+            op: Op::Eq,
+            right,
+        } => {
+            let col = match (&**left, &**right) {
+                (Column(c), Literal(_)) | (Literal(_), Column(c)) => c,
+                _ => return None,
+            };
+            let s = stats.column_stats.get(&col.name)?;
+            Some((1.0 - s.null_fraction) / s.distinct_count.max(1) as f64)
+        }
+        IsNull(inner) | IsNotNull(inner) => {
+            let Column(c) = &**inner else { return None };
+            let fraction = stats.column_stats.get(&c.name)?.null_fraction;
+            Some(if matches!(expr, IsNull(_)) {
+                fraction
+            } else {
+                1.0 - fraction
+            })
+        }
+        _ => None,
+    }
+}
+
 impl CostModel for SimpleCostModel {
     fn estimate_cost(&self, op: &LogicalOperator, stats: &Statistics) -> CostEstimate {
         match op {
-            LogicalOperator::Scan(_) => self.estimate_scan_cost(stats),
+            LogicalOperator::Scan(scan) => {
+                let mut cost = self.estimate_scan_cost(stats);
+                for predicate in &scan.filters {
+                    if let Some(fraction) = analyzed_fraction(predicate, stats) {
+                        cost.rows *= fraction;
+                    }
+                }
+                cost
+            }
 
             LogicalOperator::Filter(filter) => {
                 let input_cost = self.estimate_cost(&filter.input, stats);
@@ -338,9 +375,12 @@ impl CostModel for SimpleCostModel {
         self.estimate_cost(op, stats).rows
     }
 
-    fn estimate_selectivity(&self, op: &LogicalOperator, _stats: &Statistics) -> f64 {
+    fn estimate_selectivity(&self, op: &LogicalOperator, stats: &Statistics) -> f64 {
         match op {
             LogicalOperator::Filter(filter) => {
+                if let Some(fraction) = analyzed_fraction(&filter.predicate, stats) {
+                    return fraction;
+                }
                 // Simple heuristic based on predicate structure
                 use crate::logical::LogicalExpr;
 

@@ -220,27 +220,33 @@ impl<P: Clone> PlanCache<P> {
 /// string literals (e.g. `'Alice'`) are **not** lowercased so that cache keys
 /// remain faithful to the original literal values.
 pub fn normalize_sql(sql: &str) -> String {
-    // First, collapse whitespace while preserving content inside single quotes.
-    let collapsed = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-
-    // Now lowercase only the portions outside of single-quoted strings.
-    let mut result = String::with_capacity(collapsed.len());
-    let mut in_quote = false;
-
-    let mut chars = collapsed.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            in_quote = !in_quote;
+    // Use exact text for comments, dollar quoting and dialect-specific escapes.
+    if sql.contains("--") || sql.contains("/*") || sql.contains(['$', '\\']) {
+        return sql.to_owned();
+    }
+    let mut result = String::with_capacity(sql.len());
+    let mut quote = None;
+    let mut space = false;
+    for ch in sql.chars() {
+        if let Some(end) = quote {
             result.push(ch);
-        } else if in_quote {
-            // Inside a string literal – preserve original case
-            result.push(ch);
-        } else {
-            // Outside a string literal – lowercase
-            for lower in ch.to_lowercase() {
-                result.push(lower);
+            if ch == end {
+                quote = None;
             }
+            continue;
         }
+        if ch.is_whitespace() {
+            space = !result.is_empty();
+            continue;
+        }
+        if space {
+            result.push(' ');
+            space = false;
+        }
+        if matches!(ch, '\'' | '"' | '`') {
+            quote = Some(ch);
+        }
+        result.extend(ch.to_lowercase());
     }
 
     result
@@ -321,6 +327,18 @@ mod tests {
         assert_eq!(
             normalize_sql("SELECT  *  FROM   users  WHERE  id = 1"),
             "select * from users where id = 1"
+        );
+    }
+
+    #[test]
+    fn normalized_keys_keep_quoted_whitespace() {
+        assert_eq!(
+            normalize_sql("  SELECT  \"My  Key\" FROM t WHERE id='O''Brien  Jr'  "),
+            "select \"My  Key\" from t where id='O''Brien  Jr'"
+        );
+        assert_ne!(
+            normalize_sql("SELECT 'a b'"),
+            normalize_sql("SELECT 'a  b'")
         );
     }
 

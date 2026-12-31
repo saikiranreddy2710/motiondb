@@ -17,9 +17,44 @@ use crate::physical::{
     ExecutionContext, ExecutionMetrics, PhysicalExpr, PhysicalOperator, PhysicalPlan,
 };
 
+// Only equalities in a conjunction constrain every candidate. An OR or a cast
+// must go through normal evaluation, even when its children mention a key.
+fn key_literal(expr: &PhysicalExpr, index: usize, ty: &crate::parser::DataType) -> Option<Value> {
+    use crate::logical::BinaryOp;
+    use crate::parser::{DataType, Literal};
+    let PhysicalExpr::BinaryExpr { left, op, right } = expr else {
+        return None;
+    };
+    match op {
+        BinaryOp::And => key_literal(left, index, ty).or_else(|| key_literal(right, index, ty)),
+        BinaryOp::Eq => {
+            let lit = match (&**left, &**right) {
+                (PhysicalExpr::Column { index: i, .. }, PhysicalExpr::Literal(lit))
+                | (PhysicalExpr::Literal(lit), PhysicalExpr::Column { index: i, .. })
+                    if *i == index =>
+                {
+                    lit
+                }
+                _ => return None,
+            };
+            match (ty, lit) {
+                (
+                    DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt,
+                    Literal::Integer(_),
+                )
+                | (DataType::Text | DataType::Varchar(_) | DataType::Char(_), Literal::String(_))
+                | (DataType::Boolean, Literal::Boolean(_)) => Some(Value::from_literal(lit)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Query executor that runs physical plans.
 #[derive(Debug)]
 pub struct QueryExecutor {
+    storage: Option<Arc<crate::storage::StorageEngine>>,
     /// Execution context.
     #[allow(dead_code)]
     ctx: ExecutionContext,
@@ -32,8 +67,56 @@ impl QueryExecutor {
     pub fn new(ctx: ExecutionContext) -> Self {
         Self {
             ctx,
+            storage: None,
             tables: HashMap::new(),
         }
+    }
+
+    /// Load base relations on demand. Explicitly registered CTEs take precedence.
+    pub fn with_storage(mut self, storage: Arc<crate::storage::StorageEngine>) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+
+    fn scan_data<'a>(
+        &self,
+        name: &str,
+        filters: impl Iterator<Item = &'a PhysicalExpr> + Clone,
+    ) -> Result<Vec<RecordBatch>, ExecutionError> {
+        if let Some(data) = self.tables.get(name) {
+            return Ok(data.clone());
+        }
+        let Some(storage) = &self.storage else {
+            return Ok(Vec::new());
+        };
+        let store = storage
+            .get_table(name)
+            .ok_or_else(|| ExecutionError::Internal(format!("table not found: {name}")))?;
+        let info = store.info();
+        if !info.primary_key.is_empty() && store.canonical_keys() {
+            let key: Option<Vec<_>> = info
+                .primary_key
+                .iter()
+                .map(|&index| {
+                    filters.clone().find_map(|expr| {
+                        key_literal(expr, index, &info.schema.fields()[index].data_type)
+                    })
+                })
+                .collect();
+            if let Some(key) = key {
+                let row = store
+                    .get(&key)
+                    .map_err(|e| ExecutionError::Internal(e.to_string()))?;
+                if store.canonical_keys() {
+                    let batch = RecordBatch::from_rows(info.schema.clone(), row.as_slice())
+                        .map_err(ExecutionError::Internal)?;
+                    return Ok(vec![batch]);
+                }
+            }
+        }
+        storage
+            .execute_scan(name)
+            .map_err(|e| ExecutionError::Internal(e.to_string()))
     }
 
     /// Registers a table with data.
@@ -166,23 +249,16 @@ impl QueryExecutor {
     fn build_operator(&self, op: &PhysicalOperator) -> Result<Box<dyn Operator>, ExecutionError> {
         match op {
             PhysicalOperator::SeqScan(scan) => {
-                let data = self
-                    .tables
-                    .get(&scan.table_name)
-                    .cloned()
-                    .unwrap_or_default();
+                let data = self.scan_data(&scan.table_name, scan.filters.iter())?;
                 Ok(Box::new(SeqScanExec::from_physical(scan, data)))
             }
 
             PhysicalOperator::IndexScan(scan) => {
-                // Execute as filtered sequential scan with index conditions applied.
-                // The planner chose this path because an index exists — the executor
-                // applies all conditions as filters for correctness.
-                let data = self
-                    .tables
-                    .get(&scan.table_name)
-                    .cloned()
-                    .unwrap_or_default();
+                // Keep all residual predicates even when a key probe succeeds.
+                let data = self.scan_data(
+                    &scan.table_name,
+                    scan.index_conditions.iter().chain(&scan.filters),
+                )?;
                 let base: Box<dyn Operator> = Box::new(SeqScanExec::new(
                     scan.table_schema.clone(),
                     scan.table_name.clone(),
@@ -352,7 +428,10 @@ impl QueryExecutor {
 
             PhysicalOperator::Empty(empty) if empty.produce_one_row => {
                 // SELECT without FROM evaluates expressions once over a zero-column row.
-                Ok(Box::new(ValuesExec::new(empty.schema.clone(), vec![vec![]])))
+                Ok(Box::new(ValuesExec::new(
+                    empty.schema.clone(),
+                    vec![vec![]],
+                )))
             }
             PhysicalOperator::Empty(empty) => Ok(Box::new(EmptyExec::new(empty.schema.clone()))),
 

@@ -184,6 +184,38 @@ impl Authorizer {
         roles.remove(name).is_some()
     }
 
+    /// Change direct grants atomically after validating all target roles.
+    pub fn change_grants(
+        &self,
+        caller: &Identity,
+        targets: &[String],
+        permissions: &[Permission],
+        grant: bool,
+    ) -> Result<(), String> {
+        if !caller.is_superuser() {
+            return Err("permission changes require a superuser".into());
+        }
+        let mut roles = self.roles.write();
+        for name in targets {
+            match roles.get(name) {
+                Some(r) if !r.builtin => (),
+                Some(_) => return Err(format!("cannot change built-in role {name}")),
+                None => return Err(format!("unknown role {name}")),
+            }
+        }
+        for name in targets {
+            let role = roles.get_mut(name).unwrap();
+            for perm in permissions {
+                if grant {
+                    role.permissions.insert(perm.clone());
+                } else {
+                    role.permissions.remove(perm);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Grant a permission to a role.
     ///
     /// Only a superuser is allowed to grant permissions. Returns an error

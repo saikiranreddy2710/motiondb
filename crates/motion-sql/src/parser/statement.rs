@@ -18,9 +18,25 @@ pub enum ExplainFormat {
     Json,
 }
 
+/// Table privileges exposed by GRANT and REVOKE.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum TablePrivilege {
+    Select,
+    Insert,
+    Update,
+    Delete,
+}
+
 /// A parsed SQL statement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Statement {
+    /// Change explicit role permissions on one table.
+    Permissions {
+        grant: bool,
+        table: String,
+        roles: Vec<String>,
+        privileges: Vec<TablePrivilege>,
+    },
     /// SELECT query.
     Select(SelectStatement),
     /// INSERT statement.
@@ -67,6 +83,13 @@ pub enum Statement {
     },
     /// SHOW TABLES statement.
     ShowTables,
+    /// Flush obsolete versions, optionally refreshing planner statistics.
+    Vacuum {
+        table: Option<String>,
+        analyze: bool,
+    },
+    /// Refresh statistics for one table or the current database.
+    Analyze(Option<String>),
     /// SHOW DATABASES statement.
     ShowDatabases,
     /// DESCRIBE/DESC table statement.
@@ -113,7 +136,58 @@ pub enum Statement {
 impl Statement {
     /// Converts from sqlparser's Statement.
     pub fn from_sql_ast(stmt: sql_ast::Statement) -> ParseResult<Self> {
+        let grant = matches!(stmt, sql_ast::Statement::Grant { .. });
         match stmt {
+            sql_ast::Statement::Grant {
+                privileges,
+                objects,
+                grantees,
+                with_grant_option: false,
+                granted_by: None,
+            }
+            | sql_ast::Statement::Revoke {
+                privileges,
+                objects,
+                grantees,
+                cascade: false,
+                granted_by: None,
+            } => {
+                use sql_ast::{Action, GrantObjects, Privileges};
+                let GrantObjects::Tables(tables) = objects else {
+                    return Err(ParseError::Unsupported("expected a table".into()));
+                };
+                if tables.len() != 1 || tables[0].0.len() != 1 {
+                    return Err(ParseError::Unsupported(
+                        "expected one unqualified table".into(),
+                    ));
+                }
+                let privileges = match privileges {
+                    Privileges::All { .. } => vec![
+                        TablePrivilege::Select,
+                        TablePrivilege::Insert,
+                        TablePrivilege::Update,
+                        TablePrivilege::Delete,
+                    ],
+                    Privileges::Actions(actions) => actions
+                        .into_iter()
+                        .map(|a| match a {
+                            Action::Select { columns: None } => Ok(TablePrivilege::Select),
+                            Action::Insert { columns: None } => Ok(TablePrivilege::Insert),
+                            Action::Update { columns: None } => Ok(TablePrivilege::Update),
+                            Action::Delete => Ok(TablePrivilege::Delete),
+                            _ => Err(ParseError::Unsupported(
+                                "unsupported table privilege".into(),
+                            )),
+                        })
+                        .collect::<ParseResult<Vec<_>>>()?,
+                };
+                Ok(Self::Permissions {
+                    grant,
+                    table: tables[0].0[0].value.clone(),
+                    roles: grantees.into_iter().map(|r| r.value).collect(),
+                    privileges,
+                })
+            }
             sql_ast::Statement::Query(query) => Self::convert_query(*query),
             sql_ast::Statement::Insert {
                 table_name,

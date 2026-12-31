@@ -67,6 +67,7 @@ impl Wal {
 
         // Create WAL directory if it doesn't exist
         std::fs::create_dir_all(&config.dir)?;
+        config.prepare_archive()?;
 
         let config = Arc::new(config);
         let writer = Arc::new(WalWriter::new(Arc::clone(&config)));
@@ -96,6 +97,8 @@ impl Wal {
     /// Opens an existing WAL, recovering from disk.
     pub fn open(config: WalConfig) -> WalResult<Self> {
         config.validate().map_err(WalError::config_error)?;
+        std::fs::create_dir_all(&config.dir)?;
+        config.prepare_archive()?;
 
         let config = Arc::new(config);
 
@@ -111,9 +114,21 @@ impl Wal {
 
         // Get the active segment if any
         let active_segment = reader.segments().last().cloned();
+        if config.archive_dir.is_some() {
+            for seg in reader.segments() {
+                if Some(seg.segment_id()) != active_segment.as_ref().map(|s| s.segment_id())
+                    || config.archived(seg.segment_id())?
+                {
+                    config.archive(seg.path())?;
+                }
+            }
+        }
 
         let writer = if let Some(segment) = active_segment {
             if segment.is_active() {
+                if config.archived(segment.segment_id())? {
+                    segment.seal()?;
+                }
                 Arc::new(WalWriter::with_segment(
                     Arc::clone(&config),
                     segment,
@@ -305,9 +320,9 @@ impl Wal {
     pub fn sync(&self) -> WalResult<()> {
         if let Some(ref gc) = self.group_commit {
             gc.flush()?;
-        } else {
-            self.writer.sync()?;
         }
+        // Direct appends are not necessarily queued in the group manager.
+        self.writer.sync()?;
         self.stats.syncs.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -433,6 +448,13 @@ impl Wal {
 
             if let Some(file_segment_id) = crate::reader::WalReader::parse_segment_id(&path) {
                 if file_segment_id < segment_id {
+                    if self
+                        .active_segment()
+                        .is_some_and(|seg| seg.segment_id() <= file_segment_id)
+                    {
+                        continue;
+                    }
+                    self.config.archive(&path)?;
                     std::fs::remove_file(&path)?;
                 }
             }
@@ -467,6 +489,66 @@ mod tests {
             .with_max_record_size(256 * 1024) // Must be <= segment_size / 2
             .with_sync_policy(SyncPolicy::EveryWrite)
             .with_preallocate_segments(false)
+    }
+
+    #[test]
+    fn archive_rotation_reopen_and_conflict_protection() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("archive");
+        let mut config = test_config(tmp.path());
+        config.archive_dir = Some(dir.clone());
+        let wal = Wal::new(config.clone()).unwrap();
+        wal.log_commit(TxnId::new(1), 123).unwrap();
+        let archived = dir.join("wal_0000000000000000.log");
+        assert!(!archived.exists());
+        wal.rotate_segment().unwrap();
+        let original = std::fs::read(config.segment_path(0)).unwrap();
+        assert_eq!(original, std::fs::read(&archived).unwrap());
+        wal.log_commit(TxnId::new(2), 456).unwrap();
+        wal.close().unwrap();
+        drop(wal);
+        let reopened = Wal::open(config.clone()).unwrap();
+        reopened.log_commit(TxnId::new(3), 789).unwrap();
+        assert_eq!(reopened.active_segment().unwrap().segment_id(), 2);
+        std::fs::write(&archived, "collision").unwrap();
+        assert!(reopened
+            .truncate_before(Lsn::new(config.segment_size as u64))
+            .is_err());
+        assert_eq!(original, std::fs::read(config.segment_path(0)).unwrap());
+        assert_eq!(std::fs::read(&archived).unwrap(), b"collision");
+        reopened.close().unwrap();
+        assert!(Wal::open(config).is_err());
+    }
+
+    #[test]
+    fn archives_automatically_on_capacity() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.archive_dir = Some(tmp.path().join("archive"));
+        let wal = Wal::new(config.clone()).unwrap();
+        for i in 1..=6 {
+            wal.log_insert(
+                TxnId::new(i),
+                InsertPayload {
+                    page_id: PageId::new(1),
+                    slot_id: 0,
+                    key: Bytes::from("k"),
+                    value: Bytes::from(vec![1; 200_000]),
+                },
+            )
+            .unwrap();
+        }
+        assert!(config.archived(0).unwrap());
+        assert!(!config.archived(1).unwrap());
+        wal.close().unwrap();
+        let mut reader =
+            WalReader::new(Arc::new(test_config(config.archive_dir.as_ref().unwrap())));
+        reader.open_all_segments().unwrap();
+        let records = reader.iter().collect::<WalResult<Vec<_>>>().unwrap();
+        assert_eq!(records.len(), 8);
+        assert!(records
+            .windows(2)
+            .all(|r| r[0].header.lsn < r[1].header.lsn));
     }
 
     #[test]

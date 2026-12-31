@@ -25,6 +25,8 @@ pub struct ServerConfig {
     /// WAL directory (defaults to data_dir/wal).
     #[serde(default)]
     pub wal_dir: Option<PathBuf>,
+    /// Optional destination for completed WAL segments.
+    pub wal_archive_dir: Option<PathBuf>,
 
     /// Run in memory-only mode.
     #[serde(default)]
@@ -130,6 +132,7 @@ impl Default for ServerConfig {
             port: default_port(),
             data_dir: None,
             wal_dir: None,
+            wal_archive_dir: None,
             memory_mode: false,
             max_connections: default_max_connections(),
             buffer_pool_mb: default_buffer_pool_mb(),
