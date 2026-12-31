@@ -97,6 +97,9 @@ pub const DEFAULT_DATABASE_NAME: &str = "motiondb";
 
 /// The main database engine.
 pub struct Database {
+    // Explicit transactions apply changes eagerly. Block maintenance until
+    // their undo logs have been resolved, and serialize BEGIN with maintenance.
+    pub(super) active_transactions: parking_lot::Mutex<usize>,
     pub(super) locks: super::session::LockManager,
     /// Configuration.
     config: DatabaseConfig,
@@ -204,6 +207,7 @@ impl Database {
             wal,
             sessions: RwLock::new(HashMap::new()),
             locks: Default::default(),
+            active_transactions: Default::default(),
             next_session_id: AtomicU64::new(1),
             total_sessions: AtomicU64::new(0),
             started_at: Instant::now(),

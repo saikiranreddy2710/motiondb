@@ -67,6 +67,13 @@ pub enum Statement {
     },
     /// SHOW TABLES statement.
     ShowTables,
+    /// Flush obsolete versions, optionally refreshing planner statistics.
+    Vacuum {
+        table: Option<String>,
+        analyze: bool,
+    },
+    /// Refresh statistics for one table or the current database.
+    Analyze(Option<String>),
     /// SHOW DATABASES statement.
     ShowDatabases,
     /// DESCRIBE/DESC table statement.

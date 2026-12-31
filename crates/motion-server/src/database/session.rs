@@ -282,6 +282,7 @@ impl Session {
         }
 
         let txn_id = TxnId::new(self.id.as_u64() * 1_000_000 + self.statement_count);
+        *self.database.active_transactions.lock() += 1;
         self.current_txn = Some(txn_id);
         self.undo_log.clear();
         self.state = SessionState::InTransaction;
@@ -305,6 +306,7 @@ impl Session {
         self.release_locks(0);
         self.undo_log.clear();
         self.current_txn = None;
+        *self.database.active_transactions.lock() -= 1;
         self.state = SessionState::Idle;
 
         Ok(())
@@ -323,6 +325,7 @@ impl Session {
         self.savepoints.clear();
 
         self.current_txn = None;
+        *self.database.active_transactions.lock() -= 1;
         self.state = SessionState::Idle;
 
         Ok(())
@@ -1139,6 +1142,14 @@ impl Session {
             }
 
             // ALTER TABLE requires Alter privilege on the table
+            Statement::Vacuum { table, .. } | Statement::Analyze(table) => match table {
+                Some(t) => self
+                    .authorizer
+                    .check_table(&self.identity, db, t, Privilege::Alter),
+                None => self
+                    .authorizer
+                    .check_database(&self.identity, db, Privilege::Alter),
+            },
             Statement::AlterTable(alter) => self.authorizer.check_table(
                 &self.identity,
                 db,
@@ -1227,6 +1238,7 @@ impl Session {
     /// Extract the target object name for audit logging.
     fn statement_target(statement: &Statement) -> Option<String> {
         match statement {
+            Statement::Vacuum { table, .. } | Statement::Analyze(table) => table.clone(),
             Statement::Select(_) => None,
             Statement::Insert(insert) => Some(insert.table.table.clone()),
             Statement::Update(update) => Some(update.table.table.clone()),
@@ -1359,6 +1371,8 @@ impl Session {
             }
 
             // SHOW/DESCRIBE statements
+            Statement::Vacuum { table, analyze } => self.maintain(table.as_deref(), true, *analyze),
+            Statement::Analyze(table) => self.maintain(table.as_deref(), false, true),
             Statement::ShowTables => self.execute_show_tables(),
             Statement::ShowDatabases => self.execute_show_databases(),
             Statement::DescribeTable(table_name) => self.execute_describe_table(table_name),
@@ -2560,13 +2574,8 @@ impl Session {
 
         // Execute
         let exec_ctx = ExecutionContext::default();
-        let mut executor = motion_sql::executor::QueryExecutor::new(exec_ctx);
-
-        for tbl in self.storage().list_tables() {
-            if let Ok(batches) = self.storage().execute_scan(&tbl) {
-                executor.register_table(tbl, batches);
-            }
-        }
+        let executor =
+            motion_sql::executor::QueryExecutor::new(exec_ctx).with_storage(self.storage());
 
         let result = executor.execute(&plan)?;
 
@@ -2656,14 +2665,8 @@ impl Session {
 
         // ── Execute ─────────────────────────────────────────────
         let ctx = ExecutionContext::default();
-        let mut executor = motion_sql::executor::QueryExecutor::new(ctx);
-
-        // Register real tables
-        for table_name in self.storage().list_tables() {
-            if let Ok(batches) = self.storage().execute_scan(&table_name) {
-                executor.register_table(table_name, batches);
-            }
-        }
+        let mut executor =
+            motion_sql::executor::QueryExecutor::new(ctx).with_storage(self.storage());
 
         // Materialize CTEs: execute each CTE query and register results
         // as virtual tables so the main query can reference them via SeqScan.
@@ -2732,12 +2735,7 @@ impl Session {
             .create_physical_plan(&optimized.root)
             .map_err(|e| DatabaseError::PlanError(e.to_string()))?;
 
-        let mut executor = motion_sql::executor::QueryExecutor::new(ctx);
-        for table_name in self.storage().list_tables() {
-            if let Ok(batches) = self.storage().execute_scan(&table_name) {
-                executor.register_table(table_name, batches);
-            }
-        }
+        let executor = motion_sql::executor::QueryExecutor::new(ctx).with_storage(self.storage());
 
         let result = executor.execute(&plan)?;
         let mut rows = Vec::new();
@@ -2936,12 +2934,8 @@ impl Session {
             };
 
             let exec_ctx = ExecutionContext::default();
-            let mut executor = motion_sql::executor::QueryExecutor::new(exec_ctx);
-            for table_name in self.storage().list_tables() {
-                if let Ok(batches) = self.storage().execute_scan(&table_name) {
-                    executor.register_table(table_name, batches);
-                }
-            }
+            let mut executor =
+                motion_sql::executor::QueryExecutor::new(exec_ctx).with_storage(self.storage());
             // Register current CTE results as the CTE table
             executor.register_table(cte.name.clone(), all_batches.clone());
 
@@ -2995,12 +2989,8 @@ impl Session {
 
         // Execute
         let exec_ctx = ExecutionContext::default();
-        let mut executor = motion_sql::executor::QueryExecutor::new(exec_ctx);
-        for table_name in self.storage().list_tables() {
-            if let Ok(batches) = self.storage().execute_scan(&table_name) {
-                executor.register_table(table_name, batches);
-            }
-        }
+        let executor =
+            motion_sql::executor::QueryExecutor::new(exec_ctx).with_storage(self.storage());
 
         let result = executor
             .execute(&plan)
@@ -3072,7 +3062,11 @@ impl Session {
             .map_err(|e| DatabaseError::PlanError(e.to_string()))?;
 
         // Attach cost estimates from the logical plan
-        let stats = motion_sql::optimizer::Statistics::default();
+        let stats = match Self::extract_table_names(inner).as_slice() {
+            [name] => storage.get_table(name).and_then(|table| table.statistics()),
+            _ => None,
+        }
+        .unwrap_or_default();
         let physical_plan = physical_plan.with_cost_estimates(&optimized.root, &stats);
         let planning_time_us = start.elapsed().as_micros() as u64;
         let physical_plan = physical_plan.with_planning_time(planning_time_us);
@@ -3080,12 +3074,8 @@ impl Session {
         // For EXPLAIN ANALYZE, actually execute and collect per-operator metrics
         let analyze_metrics = if analyze {
             let ctx = ExecutionContext::default();
-            let mut executor = motion_sql::executor::QueryExecutor::new(ctx);
-            for table_name in storage.list_tables() {
-                if let Ok(batches) = storage.execute_scan(&table_name) {
-                    executor.register_table(table_name, batches);
-                }
-            }
+            let executor =
+                motion_sql::executor::QueryExecutor::new(ctx).with_storage(storage.clone());
             let (_result, metrics) = executor.execute_with_metrics(&physical_plan)?;
             Some(metrics)
         } else {
@@ -4091,10 +4081,52 @@ impl Session {
     /// Closes the session.
     pub fn close(&mut self) {
         if self.current_txn.is_some() {
-            let _ = self.rollback();
+            if let Err(error) = self.rollback() {
+                tracing::error!("rollback failed on close: {error}");
+                self.current_txn = None;
+                *self.database.active_transactions.lock() -= 1;
+            }
         }
         self.release_locks(0);
         self.state = SessionState::Closed;
+    }
+
+    fn maintain(
+        &self,
+        target: Option<&str>,
+        vacuum: bool,
+        analyze: bool,
+    ) -> DatabaseResult<StatementResult> {
+        let active = self.database.active_transactions.lock();
+        if *active != 0 {
+            return Err(DatabaseError::TransactionError(
+                "maintenance requires all explicit transactions to finish".into(),
+            ));
+        }
+        let storage = self.storage();
+        let names = match target {
+            Some(t) => vec![t.to_owned()],
+            None => storage.list_tables(),
+        };
+        for name in names {
+            let table = storage
+                .get_table(&name)
+                .ok_or(motion_sql::storage::StorageError::TableNotFound(name))?;
+            if vacuum {
+                table.vacuum()?;
+            }
+            if analyze {
+                table.analyze()?;
+            }
+        }
+        if analyze {
+            self.plan_cache.clear();
+        }
+        Ok(StatementResult::ddl(if vacuum {
+            "VACUUM"
+        } else {
+            "ANALYZE"
+        }))
     }
 }
 
@@ -7079,6 +7111,272 @@ mod tests {
         session
             .execute("INSERT INTO orders VALUES (102, 2, 75)")
             .unwrap();
+    }
+
+    #[test]
+    fn maintenance_failed_flush_retains_pending_rows() {
+        use crate::database::DatabaseConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            Database::open(DatabaseConfig {
+                data_dir: Some(dir.path().to_string_lossy().into_owned()),
+                ..DatabaseConfig::in_memory()
+            })
+            .unwrap(),
+        );
+        db.execute("CREATE TABLE jobs (id INT PRIMARY KEY, label TEXT)")
+            .unwrap();
+        db.execute(&format!(
+            "INSERT INTO jobs VALUES (1,'small'),(2,'{}')",
+            "x".repeat(9000)
+        ))
+        .unwrap();
+        assert!(db.execute("VACUUM jobs").is_err());
+        let rows = db.execute("SELECT * FROM jobs").unwrap();
+        assert_eq!(rows.as_query().unwrap().total_rows, 2);
+        db.execute("DELETE FROM jobs WHERE id=2").unwrap();
+        db.execute("VACUUM jobs").unwrap();
+        let result = db.execute("SELECT label FROM jobs").unwrap();
+        assert_eq!(
+            result.as_query().unwrap().scalar(),
+            Some(Value::string("small"))
+        );
+        db.close();
+    }
+
+    #[test]
+    fn maintenance_file_reopen_preserves_live_rows() {
+        use crate::database::DatabaseConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let config = DatabaseConfig {
+            data_dir: Some(dir.path().to_string_lossy().into_owned()),
+            ..DatabaseConfig::in_memory()
+        };
+        {
+            let db = Arc::new(Database::open(config.clone()).unwrap());
+            db.execute_batch(
+                "CREATE TABLE jobs (id INT PRIMARY KEY, label TEXT);
+                INSERT INTO jobs VALUES (1,'old'),(2,'gone'); VACUUM;
+                UPDATE jobs SET label='kept' WHERE id=1; DELETE FROM jobs WHERE id=2;
+                VACUUM ANALYZE jobs",
+            )
+            .unwrap();
+            db.storage().flush_all().unwrap();
+            db.close();
+        }
+        let reopened = Arc::new(Database::open(config).unwrap());
+        let result = reopened.execute("SELECT label FROM jobs").unwrap();
+        assert_eq!(result.as_query().unwrap().total_rows, 1);
+        assert_eq!(
+            result.as_query().unwrap().scalar(),
+            Some(Value::string("kept"))
+        );
+        reopened.close();
+    }
+
+    #[test]
+    fn maintenance_stats_and_estimates() {
+        let mut s = create_session();
+        s.execute_batch(
+            "CREATE TABLE events (id INT PRIMARY KEY, kind INT);
+            CREATE TABLE other (id INT PRIMARY KEY);
+            INSERT INTO events VALUES (1,10),(2,2),(3,2),(4,NULL),(5,9);
+            DELETE FROM events WHERE id=5; VACUUM ANALYZE events;",
+        )
+        .unwrap();
+        let events = s.storage().get_table("events").unwrap();
+        let other = s.storage().get_table("other").unwrap();
+        assert!(other.statistics().is_none());
+        let stats = events.statistics().unwrap();
+        assert_eq!(stats.row_count, 4);
+        let kind = &stats.column_stats["kind"];
+        assert_eq!(kind.distinct_count, 2);
+        assert_eq!(kind.null_fraction, 0.25);
+        assert_eq!(kind.min_value.as_deref(), Some("2"));
+        assert_eq!(kind.max_value.as_deref(), Some("10"));
+        let plan = s.execute("EXPLAIN SELECT * FROM events").unwrap().display();
+        assert!(plan.contains("rows=4)"), "{plan}");
+        let filtered = s
+            .execute("EXPLAIN SELECT * FROM events WHERE kind=2")
+            .unwrap()
+            .display();
+        assert!(filtered.contains("rows=1)"), "{filtered}");
+        s.execute("ANALYZE;").unwrap();
+        assert_eq!(other.statistics().unwrap().row_count, 0);
+        s.execute("VACUUM").unwrap();
+        assert_eq!(
+            s.execute("SELECT * FROM events")
+                .unwrap()
+                .as_query()
+                .unwrap()
+                .total_rows,
+            4
+        );
+        assert!(s.execute("VACUUM missing").is_err());
+        assert!(s.execute("ANALYZE events extra").is_err());
+        assert!(s.execute("VACUUM FULL events").is_err());
+    }
+
+    #[test]
+    fn maintenance_blocks_active_transactions_and_checks_privileges() {
+        use crate::database::DatabaseConfig;
+        let db = Arc::new(
+            Database::open(DatabaseConfig {
+                authz_enabled: true,
+                ..DatabaseConfig::in_memory()
+            })
+            .unwrap(),
+        );
+        db.execute("CREATE TABLE events (id INT PRIMARY KEY)")
+            .unwrap();
+        let mut s = Session::new(
+            SessionId::new(100),
+            db.clone(),
+            "motiondb".into(),
+            SessionConfig::default(),
+        );
+        s.execute("BEGIN").unwrap();
+        s.execute("INSERT INTO events VALUES (1)").unwrap();
+        assert!(matches!(
+            db.execute("VACUUM"),
+            Err(DatabaseError::TransactionError(_))
+        ));
+        assert!(s.execute("ANALYZE events").is_err());
+        s.execute("ROLLBACK").unwrap();
+        db.execute("VACUUM ANALYZE").unwrap();
+        assert_eq!(
+            s.storage()
+                .get_table("events")
+                .unwrap()
+                .statistics()
+                .unwrap()
+                .row_count,
+            0
+        );
+        let mut user = Identity::system();
+        user.roles.clear();
+        s.set_identity(user);
+        for sql in ["VACUUM", "VACUUM events", "ANALYZE events", "ANALYZE"] {
+            assert!(matches!(
+                s.execute(sql),
+                Err(DatabaseError::AuthorizationError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn cached_point_queries_distinguish_text_key_spaces() {
+        let mut s = create_session();
+        s.execute("CREATE TABLE tags (name TEXT PRIMARY KEY, id INT)")
+            .unwrap();
+        s.execute("INSERT INTO tags VALUES ('a b',1), ('a  b',2)")
+            .unwrap();
+        for (key, id) in [("a b", 1), ("a  b", 2), ("a b", 1)] {
+            let result = s
+                .execute(&format!("SELECT id FROM tags WHERE name='{key}'"))
+                .unwrap();
+            assert_eq!(result.as_query().unwrap().scalar(), Some(Value::BigInt(id)));
+        }
+    }
+
+    #[test]
+    fn primary_key_probe_respects_tombstones_and_rollback() {
+        let mut s = create_session();
+        s.execute("CREATE TABLE inventory (sku TEXT PRIMARY KEY, qty INT)")
+            .unwrap();
+        s.execute("INSERT INTO inventory VALUES ('ABC',1), ('abc',2)")
+            .unwrap();
+        s.execute("BEGIN").unwrap();
+        let get = "SELECT qty FROM inventory WHERE sku='ABC'";
+        assert_eq!(
+            s.execute(get).unwrap().as_query().unwrap().scalar(),
+            Some(Value::BigInt(1))
+        );
+        s.execute("DELETE FROM inventory WHERE sku='ABC'").unwrap();
+        assert_eq!(s.execute(get).unwrap().as_query().unwrap().total_rows, 0);
+        s.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            s.execute(get).unwrap().as_query().unwrap().scalar(),
+            Some(Value::BigInt(1))
+        );
+    }
+
+    #[test]
+    fn primary_key_falls_back_for_native_integer_widths() {
+        let mut s = create_session();
+        s.execute("CREATE TABLE codes (id INT PRIMARY KEY)")
+            .unwrap();
+        let store = s.storage().get_table("codes").unwrap();
+        store.insert(Row::new(vec![Value::Int(7)])).unwrap();
+        let before = store.hybrid_stats().scan_count;
+        assert_eq!(
+            s.execute("SELECT * FROM codes WHERE id=7")
+                .unwrap()
+                .as_query()
+                .unwrap()
+                .total_rows,
+            1
+        );
+        assert_eq!(store.hybrid_stats().scan_count, before + 1);
+    }
+
+    #[test]
+    fn primary_key_queries_avoid_scans_and_keep_residual_predicates() {
+        let mut s = create_session();
+        s.execute("CREATE TABLE items (id INT PRIMARY KEY, label TEXT)")
+            .unwrap();
+        s.execute("INSERT INTO items VALUES (1,'a'), (2,'b')")
+            .unwrap();
+        s.execute("CREATE TABLE pairs (a INT, b TEXT, PRIMARY KEY(a,b))")
+            .unwrap();
+        s.execute("INSERT INTO pairs VALUES (1,'a'),(1,'b')")
+            .unwrap();
+        let items = s.storage().get_table("items").unwrap();
+        let pairs = s.storage().get_table("pairs").unwrap();
+        let scans = || {
+            (
+                items.hybrid_stats().scan_count,
+                pairs.hybrid_stats().scan_count,
+            )
+        };
+        let initial = scans();
+        assert_eq!(
+            s.execute("SELECT label FROM items WHERE id=2")
+                .unwrap()
+                .as_query()
+                .unwrap()
+                .scalar(),
+            Some(Value::string("b"))
+        );
+        for (sql, count) in [
+            ("SELECT * FROM items WHERE 3=id", 0),
+            ("SELECT * FROM items WHERE id=2 AND label='a'", 0),
+            ("SELECT * FROM pairs WHERE b='b' AND a=1", 1),
+        ] {
+            assert_eq!(
+                s.execute(sql).unwrap().as_query().unwrap().total_rows,
+                count,
+                "{sql}"
+            );
+        }
+        assert_eq!(initial, scans());
+        assert_eq!(
+            s.execute("SELECT * FROM items WHERE id=1 OR id=2")
+                .unwrap()
+                .as_query()
+                .unwrap()
+                .total_rows,
+            2
+        );
+        assert_eq!(
+            s.execute("SELECT * FROM pairs WHERE a=1")
+                .unwrap()
+                .as_query()
+                .unwrap()
+                .total_rows,
+            2
+        );
+        assert_eq!(scans(), (initial.0 + 1, initial.1 + 1));
     }
 
     #[test]

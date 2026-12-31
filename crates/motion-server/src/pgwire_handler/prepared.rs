@@ -157,6 +157,8 @@ impl QueryParser for PreparedCache {
             return Ok(entry);
         }
         let command = sql
+            .trim_end()
+            .trim_end_matches(';')
             .split_whitespace()
             .next()
             .unwrap_or("")
@@ -164,7 +166,7 @@ impl QueryParser for PreparedCache {
         let mut types = declared.to_vec();
         let ast = if matches!(
             command.as_str(),
-            "" | "copy" | "set" | "show" | "discard" | "deallocate"
+            "" | "copy" | "set" | "show" | "discard" | "deallocate" | "vacuum" | "analyze"
         ) {
             None
         } else {

@@ -10,6 +10,8 @@
 //! - **Persistence**: Background flush merges MemTable into SageTree
 //! - **ML-ready**: HybridStats exposed for learned cost models
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use motion_common::types::Key;
 use motion_storage::sagetree::{CursorEntry, KeyRange, SageTree};
 
@@ -35,12 +37,16 @@ pub struct TableStore {
     encoder: RowEncoder,
     /// Row decoder.
     decoder: RowDecoder,
+    // Storage tags integer widths separately, while SQL equality can coerce them.
+    // Fall back to a scan if rows use anything except the SQL literal encoding.
+    canonical_keys: AtomicBool,
+    analysis: parking_lot::RwLock<Option<crate::optimizer::Statistics>>,
 }
 
 impl TableStore {
     /// Creates a new table store with an in-memory SageTree.
     pub fn new(info: TableInfo) -> Self {
-        Self::with_tree(info, SageTree::new())
+        Self::build(info, HybridStore::new(), true)
     }
 
     /// Creates a table store with a pre-built SageTree.
@@ -60,6 +66,12 @@ impl TableStore {
 
     /// Creates a table store with a pre-built HybridStore.
     pub fn with_hybrid(info: TableInfo, hybrid: HybridStore) -> Self {
+        // Prebuilt stores may contain keys written with other integer widths.
+        // A runtime row count is not proof of their on-disk encoding.
+        Self::build(info, hybrid, false)
+    }
+
+    fn build(info: TableInfo, hybrid: HybridStore, canonical: bool) -> Self {
         // If no primary key is specified, use the first column as the default
         // This ensures rows can be uniquely identified
         let primary_key = if info.primary_key.is_empty() && !info.schema.is_empty() {
@@ -73,6 +85,8 @@ impl TableStore {
 
         Self {
             info,
+            canonical_keys: AtomicBool::new(canonical),
+            analysis: Default::default(),
             hybrid,
             encoder,
             decoder,
@@ -82,6 +96,29 @@ impl TableStore {
     /// Returns the table info.
     pub fn info(&self) -> &TableInfo {
         &self.info
+    }
+
+    pub(crate) fn canonical_keys(&self) -> bool {
+        self.canonical_keys.load(Ordering::Acquire)
+    }
+
+    fn observe_key(&self, row: &Row) {
+        use crate::parser::DataType;
+        for &i in &self.info.primary_key {
+            if !matches!(
+                (&self.info.schema.fields()[i].data_type, row.get(i)),
+                (
+                    DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt,
+                    Some(Value::BigInt(_))
+                ) | (
+                    DataType::Text | DataType::Varchar(_) | DataType::Char(_),
+                    Some(Value::String(_))
+                ) | (DataType::Boolean, Some(Value::Boolean(_)))
+            ) {
+                self.canonical_keys.store(false, Ordering::Release);
+                break;
+            }
+        }
     }
 
     /// Returns the table name.
@@ -102,6 +139,52 @@ impl TableStore {
     /// Returns the hybrid storage statistics (for EXPLAIN ANALYZE / ML models).
     pub fn hybrid_stats(&self) -> super::hybrid::HybridStats {
         self.hybrid.stats()
+    }
+
+    /// Snapshot from the latest ANALYZE. Shared by sessions until refreshed.
+    pub fn statistics(&self) -> Option<crate::optimizer::Statistics> {
+        self.analysis.read().clone()
+    }
+
+    /// Collect statistics from live rows only. Publish after the full scan succeeds.
+    pub fn analyze(&self) -> StorageResult<()> {
+        let rows = self.scan_all()?;
+        let mut stats = crate::optimizer::Statistics::with_row_count(rows.len());
+        let mut bytes = 0;
+        for row in &rows {
+            bytes += self.encoder.encode_value(row)?.len();
+        }
+        stats.avg_row_size = bytes.checked_div(rows.len()).unwrap_or(0);
+        for (index, field) in self.info.schema.fields().iter().enumerate() {
+            let values = rows
+                .iter()
+                .filter_map(|r| r.get(index))
+                .filter(|v| !v.is_null());
+            let mut distinct = std::collections::HashSet::new();
+            let mut count = 0;
+            let mut width = 0;
+            for v in values.clone() {
+                distinct.insert(v);
+                count += 1;
+                width += v.to_string().len();
+            }
+            let column = stats
+                .column_stats
+                .entry(field.name().to_owned())
+                .or_default();
+            column.distinct_count = distinct.len();
+            column.null_fraction = (rows.len() - count) as f64 / rows.len().max(1) as f64;
+            column.avg_size = width.checked_div(count).unwrap_or(0);
+            column.min_value = values.clone().min().map(ToString::to_string);
+            column.max_value = values.max().map(ToString::to_string);
+        }
+        *self.analysis.write() = Some(stats);
+        Ok(())
+    }
+
+    /// Fold buffered changes and remove obsolete versions and leaf deltas.
+    pub fn vacuum(&self) -> StorageResult<()> {
+        self.hybrid.vacuum()
     }
 
     // =========================================================================
@@ -134,6 +217,7 @@ impl TableStore {
         }
 
         // Insert into hybrid store (MemTable write buffer)
+        self.observe_key(&row);
         self.hybrid.insert(key.to_vec(), value.to_vec())
     }
 
@@ -230,6 +314,7 @@ impl TableStore {
         let value = self.encoder.encode_value(&row)?;
 
         // Upsert via hybrid store
+        self.observe_key(&row);
         self.hybrid.upsert(key.to_vec(), value.to_vec())?;
         Ok(())
     }
@@ -322,6 +407,7 @@ impl TableStore {
     /// Clears all data from the table (MemTable + SageTree).
     pub fn clear(&self) {
         self.hybrid.clear();
+        *self.analysis.write() = None;
     }
 }
 

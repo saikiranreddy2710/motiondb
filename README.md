@@ -173,6 +173,7 @@ crates/
 - Multi-database support (CREATE/DROP/USE DATABASE, SHOW DATABASES)
 - SHOW TABLES, DESCRIBE TABLE
 - Basic query optimization (predicate pushdown, projection pruning)
+- On-demand table reads and direct in-memory lookups for equality filters on complete primary keys (including composite keys). Partial keys, incompatible encodings and prebuilt storage use scans.
 - Query plan caching and result caching
 - Disk persistence for SageTree (via FilePager) and LSM-KV
 - Crash recovery (WAL replay for both engines)
@@ -180,6 +181,21 @@ crates/
 - Authentication (PBKDF2 passwords, API keys, JWT tokens)
 - RBAC authorization with role inheritance
 - Tamper-proof audit logging
+
+## Table maintenance
+
+```sql
+VACUUM events;
+ANALYZE events;
+EXPLAIN SELECT * FROM events WHERE kind = 2;
+VACUUM ANALYZE;  -- all tables in the current database
+```
+
+`VACUUM` flushes the latest buffered version of each key, applies deletions and consolidates SageTree leaf deltas. It blocks reads and writes on the table during cleanup. It does not shrink the file or implement `VACUUM FULL`. A failed flush keeps pending changes in memory for retry. Maintenance is not a backup or a crash recovery mechanism.
+
+`ANALYZE` scans live rows and collects row counts, widths, distinct counts, null fractions and column ranges. Single-table `EXPLAIN` uses the snapshot for cost and row estimates, including equality and null filters. Statistics are shared across sessions, kept in memory and refreshed manually. Run it again after major changes or a restart.
+
+Both commands accept one table or no table. With authorization enabled, they require `ALTER` on the table or database respectively. Because the engine applies transactional writes eagerly, finish explicit transactions across all sessions on the server before running maintenance. Prefer a quiet period for database-wide operations; tables are processed individually.
 
 ## Running Tests
 
