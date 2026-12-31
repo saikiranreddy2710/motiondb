@@ -176,7 +176,7 @@ crates/
 - On-demand table reads and direct in-memory lookups for equality filters on complete primary keys (including composite keys). Partial keys, incompatible encodings and prebuilt storage use scans.
 - Query plan caching and result caching
 - Disk persistence for SageTree (via FilePager) and LSM-KV
-- Crash recovery (WAL replay for both engines)
+- SQL WAL archiving for the default database (automatic SQL redo is incomplete)
 - TLS/mTLS encrypted connections
 - Authentication (PBKDF2 passwords, API keys, JWT tokens)
 - RBAC authorization with role inheritance
@@ -197,6 +197,35 @@ VACUUM ANALYZE;  -- all tables in the current database
 
 Both commands accept one table or no table. With authorization enabled, they require `ALTER` on the table or database respectively. Because the engine applies transactional writes eagerly, finish explicit transactions across all sessions on the server before running maintenance. Prefer a quiet period for database-wide operations; tables are processed individually.
 
+## Statement monitoring
+
+```sql
+SELECT query, calls, rows, errors, total_exec_time, mean_exec_time, max_exec_time
+FROM pg_stat_statements ORDER BY total_exec_time DESC;
+```
+
+The in-memory view reports authorized SELECT and DML executions, including execution errors, grouped by normalized SQL for the current database and username. Times are milliseconds. The server tracks up to 1,024 groups, evicting an infrequently called group at capacity. Queries against the view do not count themselves. Comments are removed and numeric and string literals are replaced with placeholders. Identifiers remain visible. Unauthenticated PostgreSQL connections share the system identity. This is a subset of the PostgreSQL extension.
+
+## Table permissions
+
+```sql
+GRANT SELECT, INSERT ON TABLE events TO analyst;
+REVOKE INSERT ON TABLE events FROM analyst;
+```
+
+Use an authenticated superuser session with pre-existing roles (`Authorizer::create_role`). SQL permission changes reject the default system identity, including the unauthenticated PostgreSQL listener. Enable RBAC to enforce grants. Grants are in memory, apply to one table in the current database, and must be issued outside transactions. `ALL` expands to SELECT, INSERT, UPDATE and DELETE. Revoking a direct grant leaves inherited permissions intact.
+
+## WAL archives
+
+```sh
+cargo run -p motion-server --bin motiond -- --host 127.0.0.1 \
+  --data-dir ./data --wal-archive-dir ./archive
+```
+
+Use a dedicated archive directory per database instance, separate from the live WAL directory. `MOTION_WAL_ARCHIVE_DIR` sets the same option. Enabling it records net SQL row changes at commit in the default `motiondb` database. Completed segments are copied synchronously on rotation and graceful shutdown. Existing destinations must match byte for byte. Archive failures retain the live segment for retry. Keep both directories private: row data is stored unencrypted. Monitor free space and manage archive retention separately.
+
+This covers transactional INSERT, UPDATE and DELETE. DDL, TRUNCATE and other databases are outside the archived SQL stream. Automatic redo of archived SQL changes and point-in-time recovery are not implemented. Maintain separate database backups.
+
 ## Running Tests
 
 ```bash
@@ -213,7 +242,7 @@ cargo test -p motion-security
 cargo test -p motion-sql test_select_where
 ```
 
-The Waves 3–4 development snapshot passed 1,250 tests locally, with 23 ignored. Run `cargo test -p motion-server --test wave4` to exercise the PostgreSQL socket with `tokio-postgres`.
+The Wave 5 development snapshot passed 1,268 tests locally, with 23 ignored. Run `cargo test -p motion-server --test wave4 --test wave5` for PostgreSQL client and archive integration tests.
 
 ## Configuration
 
