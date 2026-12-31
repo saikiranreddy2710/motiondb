@@ -33,6 +33,7 @@ pub struct WriterStats {
 
 /// WAL writer for appending records.
 pub struct WalWriter {
+    append_gate: Mutex<()>,
     /// Configuration.
     config: Arc<WalConfig>,
     /// Current active segment.
@@ -53,6 +54,7 @@ impl WalWriter {
         Self {
             config,
             active_segment: RwLock::new(None),
+            append_gate: Mutex::new(()),
             next_lsn: AtomicU64::new(Lsn::FIRST.as_u64()),
             write_buffer: Mutex::new(Vec::with_capacity(64 * 1024)),
             stats: WriterStats::default(),
@@ -65,6 +67,7 @@ impl WalWriter {
         Self {
             config,
             active_segment: RwLock::new(Some(segment)),
+            append_gate: Mutex::new(()),
             next_lsn: AtomicU64::new(next_lsn.as_u64()),
             write_buffer: Mutex::new(Vec::with_capacity(64 * 1024)),
             stats: WriterStats::default(),
@@ -89,16 +92,39 @@ impl WalWriter {
     ///
     /// Returns the LSN where the record was written.
     pub fn append(&self, record: &WalRecord) -> WalResult<Lsn> {
+        let _gate = self.append_gate.lock();
         if self.closed.load(Ordering::Acquire) {
             return Err(WalError::Closed);
         }
 
         let bytes = record.serialize()?;
-        self.append_bytes(&bytes, record.header.lsn)
+        if self.config.archive_dir.is_some() {
+            if bytes.len() > self.config.max_record_size {
+                return Err(WalError::record_too_large(
+                    bytes.len(),
+                    self.config.max_record_size,
+                ));
+            }
+            self.ensure_segment_space(bytes.len())?;
+            let segment = self.active_segment().ok_or(WalError::NoActiveSegment)?;
+            let mut physical = record.clone();
+            let offset = segment.first_lsn().as_u64() + segment.write_position();
+            physical.header.lsn = Lsn::new(offset);
+            let written = self.append_locked(&physical.serialize()?, physical.header.lsn)?;
+            self.next_lsn
+                .store(offset + bytes.len() as u64, Ordering::Release);
+            return Ok(written);
+        }
+        self.append_locked(&bytes, record.header.lsn)
     }
 
     /// Appends raw record bytes to the WAL.
     pub fn append_bytes(&self, bytes: &[u8], lsn: Lsn) -> WalResult<Lsn> {
+        let _gate = self.append_gate.lock();
+        self.append_locked(bytes, lsn)
+    }
+
+    fn append_locked(&self, bytes: &[u8], lsn: Lsn) -> WalResult<Lsn> {
         if self.closed.load(Ordering::Acquire) {
             return Err(WalError::Closed);
         }
@@ -135,13 +161,13 @@ impl WalWriter {
 
         let needs_rotation = match segment_guard.as_ref() {
             None => true,
-            Some(seg) => !seg.has_space_for(record_size),
+            Some(seg) => !seg.is_active() || !seg.has_space_for(record_size),
         };
 
         drop(segment_guard);
 
         if needs_rotation {
-            self.rotate_segment()?;
+            self.rotate_locked()?;
         }
 
         Ok(())
@@ -149,20 +175,34 @@ impl WalWriter {
 
     /// Rotates to a new segment.
     pub fn rotate_segment(&self) -> WalResult<Arc<WalSegment>> {
+        let _gate = self.append_gate.lock();
+        self.rotate_locked()
+    }
+
+    fn rotate_locked(&self) -> WalResult<Arc<WalSegment>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(WalError::Closed);
+        }
         let mut segment_guard = self.active_segment.write();
 
         // Seal the old segment if present
         let prev_last_lsn = if let Some(ref old_seg) = *segment_guard {
             old_seg.seal()?;
+            old_seg.sync()?;
+            self.config.archive(old_seg.path())?;
             old_seg.last_lsn()
         } else {
             Lsn::INVALID
         };
 
         // Calculate new segment ID
-        let current_lsn = self.next_lsn.load(Ordering::Acquire);
-        let segment_id = self.config.segment_id_for_lsn(current_lsn);
+        let segment_id = segment_guard.as_ref().map_or(0, |s| s.segment_id() + 1);
         let path = self.config.segment_path(segment_id);
+        if path.try_exists()? || self.config.archived(segment_id)? {
+            return Err(WalError::config_error(format!(
+                "refusing to overwrite WAL segment {segment_id}"
+            )));
+        }
 
         // Create new segment
         let new_segment = Arc::new(WalSegment::create(
@@ -200,6 +240,7 @@ impl WalWriter {
 
     /// Closes the writer.
     pub fn close(&self) -> WalResult<()> {
+        let _gate = self.append_gate.lock();
         self.closed.store(true, Ordering::Release);
 
         // Seal and sync the active segment
@@ -207,6 +248,7 @@ impl WalWriter {
         if let Some(ref segment) = *segment_guard {
             segment.seal()?;
             segment.sync()?;
+            self.config.archive(segment.path())?;
         }
 
         Ok(())

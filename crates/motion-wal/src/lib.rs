@@ -28,6 +28,7 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
+mod archive;
 mod config;
 mod error;
 
