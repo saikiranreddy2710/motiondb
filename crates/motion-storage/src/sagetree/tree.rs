@@ -143,6 +143,37 @@ impl SageTree {
         }
     }
 
+    /// Restore navigation and the negative-lookup filter from persisted pages.
+    pub fn reopen(config: SageTreeConfig, pager: super::pager::FilePager) -> SageTreeResult<Self> {
+        let topology = pager.topology()?;
+        let mut tree = Self::with_pager(config, Box::new(pager));
+        if let Some((root, height, leaf_count, internal_count)) = topology {
+            *tree.root.get_mut().unwrap() = Some(root);
+            tree.height.store(height as u64, AtomicOrdering::SeqCst);
+            let mut id = tree.find_leftmost_leaf(root)?;
+            let mut entry_count = 0;
+            loop {
+                let leaf = tree.pager.get_leaf(id)?;
+                for entry in &leaf.base.entries {
+                    tree.bloom_filter.get_mut().unwrap().insert(&entry.key);
+                    entry_count += 1;
+                }
+                id = leaf.base.header.next_page;
+                if !id.is_valid() {
+                    break;
+                }
+            }
+            *tree.stats.get_mut().unwrap() = TreeStats {
+                entry_count,
+                height,
+                leaf_count,
+                internal_count,
+                ..Default::default()
+            };
+        }
+        Ok(tree)
+    }
+
     /// Flush the underlying pager to disk.
     pub fn flush(&self) -> SageTreeResult<()> {
         self.pager.flush()
@@ -232,7 +263,7 @@ impl SageTree {
             if node.needs_consolidation() {
                 node.consolidate();
             }
-            self.pager.put_leaf(leaf_id, &node)?;
+            self.store_changed_leaf(leaf_id, node)?;
         }
 
         // Add key to bloom filter for fast negative lookups
@@ -284,7 +315,7 @@ impl SageTree {
             if node.needs_consolidation() {
                 node.consolidate();
             }
-            self.pager.put_leaf(leaf_id, &node)?;
+            self.store_changed_leaf(leaf_id, node)?;
         }
 
         Ok(())
@@ -375,10 +406,7 @@ impl SageTree {
                 break;
             }
 
-            let node = match self.pager.get_leaf(leaf_id) {
-                Ok(n) => n,
-                Err(_) => break,
-            };
+            let node = self.pager.get_leaf(leaf_id)?;
 
             // Create a consolidated view of the leaf
             let mut consolidated = node.base.clone();
@@ -530,17 +558,31 @@ impl SageTree {
         };
 
         if needs_split {
-            self.split_leaf(leaf_id)?;
+            self.split_leaf(leaf_id, self.pager.get_leaf(leaf_id)?)?;
         }
 
         Ok(())
     }
 
-    /// Splits a leaf node.
-    fn split_leaf(&self, leaf_id: PageId) -> SageTreeResult<()> {
-        let (new_leaf_id, separator_key) = {
-            let mut node = self.pager.get_leaf(leaf_id)?;
+    // Variable-width rows can exceed a disk page before the key-count threshold.
+    fn store_changed_leaf(&self, id: PageId, mut node: DeltaNode) -> SageTreeResult<()> {
+        if let Some(limit) = self.pager.payload_limit() {
+            node.consolidate();
+            if node.base.entries_size() + super::node::NODE_HEADER_SIZE > limit {
+                if node.base.len() < 2 {
+                    return Err(SageTreeError::serialization(
+                        "row exceeds leaf page capacity",
+                    ));
+                }
+                return self.split_leaf(id, node);
+            }
+        }
+        self.pager.put_leaf(id, &node)
+    }
 
+    /// Splits a leaf node.
+    fn split_leaf(&self, leaf_id: PageId, mut node: DeltaNode) -> SageTreeResult<()> {
+        let (new_leaf_id, separator_key) = {
             // Consolidate before splitting
             node.consolidate();
 
@@ -555,6 +597,17 @@ impl SageTree {
 
             let right_node = DeltaNode::new(right_leaf, self.config.max_delta_chain_length);
 
+            if let Some(limit) = self.pager.payload_limit() {
+                if [&node, &right_node]
+                    .iter()
+                    .any(|n| n.base.serialize().len() > limit)
+                {
+                    self.pager.free_page(new_page_id);
+                    return Err(SageTreeError::serialization(
+                        "split leaf exceeds page capacity",
+                    ));
+                }
+            }
             // Persist both halves
             self.pager.put_leaf(leaf_id, &node)?;
             self.pager.put_leaf(new_page_id, &right_node)?;
@@ -712,33 +765,30 @@ impl SageTree {
     /// Note: This only works efficiently with the MemoryPager. For the
     /// FilePager, consolidation happens on `put_leaf()` automatically.
     pub fn consolidate_all(&self) {
+        let _ = self.try_consolidate_all();
+    }
+
+    /// Consolidate every leaf, reporting pager failures to maintenance callers.
+    pub fn try_consolidate_all(&self) -> SageTreeResult<()> {
         // Collect all leaf pages by scanning from leftmost leaf
         let root = self.root.read().unwrap();
         let root_id = match *root {
             Some(id) => id,
-            None => return,
+            None => return Ok(()),
         };
         drop(root);
 
-        if let Ok(start) = self.find_leftmost_leaf(root_id) {
-            let mut current = Some(start);
-            while let Some(leaf_id) = current {
-                if let Ok(mut node) = self.pager.get_leaf(leaf_id) {
-                    let next = if node.base.header.next_page.is_valid() {
-                        Some(node.base.header.next_page)
-                    } else {
-                        None
-                    };
-                    if !node.chain.is_empty() {
-                        node.consolidate();
-                        let _ = self.pager.put_leaf(leaf_id, &node);
-                    }
-                    current = next;
-                } else {
-                    break;
-                }
+        let mut current = Some(self.find_leftmost_leaf(root_id)?);
+        while let Some(leaf_id) = current {
+            let mut node = self.pager.get_leaf(leaf_id)?;
+            let next = node.base.header.next_page;
+            current = next.is_valid().then_some(next);
+            if !node.chain.is_empty() {
+                node.consolidate();
+                self.pager.put_leaf(leaf_id, &node)?;
             }
         }
+        Ok(())
     }
 
     /// Returns the number of pending delta records across all nodes.
@@ -805,6 +855,36 @@ mod tests {
         assert!(tree.is_empty());
         assert_eq!(tree.len(), 0);
         assert_eq!(tree.height(), 0);
+    }
+
+    #[test]
+    fn reopen_split_tree_restores_navigation_and_bloom_filter() {
+        use crate::sagetree::FilePager;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("split.sage");
+        let config = SageTreeConfig::default();
+        {
+            let tree =
+                SageTree::with_pager(config.clone(), Box::new(FilePager::open(&path).unwrap()));
+            for i in 0..40 {
+                tree.insert(
+                    Key::from_str(&format!("key{i:02}")),
+                    Value::from_str(&"x".repeat(400)),
+                )
+                .unwrap();
+            }
+            assert!(tree.height() > 0);
+            tree.flush().unwrap();
+        }
+        let tree = SageTree::reopen(config, FilePager::open_checked(&path).unwrap()).unwrap();
+        assert_eq!(tree.len(), 40);
+        assert_eq!(tree.scan(KeyRange::all()).unwrap().len(), 40);
+        for i in 0..40 {
+            assert!(tree
+                .get(&Key::from_str(&format!("key{i:02}")))
+                .unwrap()
+                .is_some());
+        }
     }
 
     #[test]

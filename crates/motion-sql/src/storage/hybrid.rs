@@ -217,7 +217,7 @@ impl HybridStore {
     pub fn insert(&self, key: Vec<u8>, value: Vec<u8>) -> StorageResult<()> {
         self.maybe_freeze();
 
-        let memtable = self.active.read().clone();
+        let memtable = self.active.read();
         memtable
             .put(Bytes::from(key), Bytes::from(value))
             .map_err(|e| StorageError::InvalidOperation(format!("memtable put failed: {}", e)))?;
@@ -231,7 +231,7 @@ impl HybridStore {
     pub fn delete(&self, key: &[u8]) -> StorageResult<()> {
         self.maybe_freeze();
 
-        let memtable = self.active.read().clone();
+        let memtable = self.active.read();
         memtable.delete(Bytes::from(key.to_vec())).map_err(|e| {
             StorageError::InvalidOperation(format!("memtable delete failed: {}", e))
         })?;
@@ -245,7 +245,7 @@ impl HybridStore {
     pub fn update(&self, key: Vec<u8>, value: Vec<u8>) -> StorageResult<()> {
         self.maybe_freeze();
 
-        let memtable = self.active.read().clone();
+        let memtable = self.active.read();
         memtable
             .put(Bytes::from(key), Bytes::from(value))
             .map_err(|e| StorageError::InvalidOperation(format!("memtable put failed: {}", e)))?;
@@ -263,7 +263,7 @@ impl HybridStore {
 
         self.maybe_freeze();
 
-        let memtable = self.active.read().clone();
+        let memtable = self.active.read();
         memtable
             .put(Bytes::from(key), Bytes::from(value))
             .map_err(|e| StorageError::InvalidOperation(format!("memtable put failed: {}", e)))?;
@@ -284,7 +284,7 @@ impl HybridStore {
         let seq = u64::MAX; // read latest
 
         // 1. Check active MemTable
-        let memtable = self.active.read().clone();
+        let memtable = self.active.read();
         if let Some((vtype, value)) = memtable.get(key, seq) {
             self.stats.write().memtable_hits += 1;
             if matches!(vtype, ValueType::Deletion) {
@@ -343,6 +343,7 @@ impl HybridStore {
     /// Uses a single BTreeMap pass: tree entries first, then MemTable entries
     /// override (newest wins). Tombstones filtered at the end.
     fn scan_range_internal(&self, range: KeyRange) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let active = self.active.read();
         self.stats.write().scan_count += 1;
 
         // Collect SageTree entries into a BTreeMap (sorted by key)
@@ -365,7 +366,7 @@ impl HybridStore {
         // Overlay MemTable entries (active + frozen).
         // MemTable iterators return entries in (user_key ASC, sequence DESC) order.
         // For each key, the first entry we see is the newest version.
-        self.overlay_memtable_entries(&mut merged);
+        self.overlay_memtable_entries(&active, &mut merged);
 
         // Filter out tombstones (None values) and collect
         Ok(merged
@@ -380,6 +381,7 @@ impl HybridStore {
     /// takes the newest version (highest sequence number).
     fn overlay_memtable_entries(
         &self,
+        memtable: &MemTable,
         merged: &mut std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     ) {
         // Collect the latest version per key from all MemTables.
@@ -407,7 +409,6 @@ impl HybridStore {
         drop(frozen);
 
         // Process active MemTable (newest — always wins over frozen)
-        let memtable = self.active.read().clone();
         let mut iter = memtable.iter();
         while iter.valid() {
             if let Some((ikey, value)) = iter.current() {
@@ -458,17 +459,22 @@ impl HybridStore {
     /// Freezes the active MemTable and creates a new one.
     fn freeze_active(&self) {
         let mut active = self.active.write();
-        let old = Arc::clone(&active);
+        self.freeze_locked(&mut active);
+    }
+
+    fn freeze_locked(&self, active: &mut Arc<MemTable>) {
+        let old = Arc::clone(active);
 
         if old.is_empty() {
             return; // nothing to freeze
         }
 
+        let new_seq = old.next_sequence();
+        self.sequence.store(new_seq, Ordering::Relaxed);
         let imm = ImmutableMemTable::from_arc(old);
         self.frozen.write().push(Arc::new(imm));
 
         let new_id = self.next_memtable_id.fetch_add(1, Ordering::Relaxed);
-        let new_seq = self.sequence.load(Ordering::Relaxed);
         *active = Arc::new(MemTable::new(new_id, self.config.memtable_size, new_seq));
 
         debug!("Froze MemTable, frozen count: {}", self.frozen.read().len());
@@ -476,30 +482,36 @@ impl HybridStore {
 
     /// Flushes all frozen MemTables into the SageTree, then flushes to disk.
     pub fn flush(&self) -> StorageResult<()> {
-        // First freeze the active memtable if it has data
-        {
-            let active = self.active.read();
-            if !active.is_empty() {
-                drop(active);
-                self.freeze_active();
-            }
-        }
+        self.flush_inner(false)
+    }
 
-        // Drain frozen MemTables into the SageTree
-        let to_flush: Vec<Arc<ImmutableMemTable>> = {
-            let mut frozen = self.frozen.write();
-            std::mem::take(&mut *frozen)
-        };
+    /// Discard superseded versions and consolidate leaf deltas under the same lock.
+    pub fn vacuum(&self) -> StorageResult<()> {
+        self.flush_inner(true)
+    }
+
+    fn flush_inner(&self, consolidate: bool) -> StorageResult<()> {
+        // Pin the active generation for all reads/writes; keep frozen buffers
+        // visible on failure so the logical contents survive a partial flush.
+        let mut active = self.active.write();
+        self.freeze_locked(&mut active);
+        let mut frozen = self.frozen.write();
+        let mut seen = std::collections::HashSet::new();
 
         let mut total_flushed = 0u64;
-        for imm in &to_flush {
+        for imm in frozen.iter().rev() {
             let mut iter = imm.iter();
             while iter.valid() {
                 if let Some((ikey, value)) = iter.current() {
+                    // Newest generation first, then descending sequence per key.
+                    if !seen.insert(ikey.user_key.clone()) {
+                        iter.next();
+                        continue;
+                    }
                     match ikey.value_type {
                         ValueType::Value => {
                             let key = Key::from(ikey.user_key.to_vec());
-                            let val = StorageValue::from_bytes(&value);
+                            let val = StorageValue::from_bytes(value);
                             // Use upsert to handle duplicates (newer wins)
                             self.tree.upsert(key, val).map_err(|e| {
                                 StorageError::InvalidOperation(format!(
@@ -512,13 +524,25 @@ impl HybridStore {
                         ValueType::Deletion => {
                             let key = Key::from(ikey.user_key.to_vec());
                             // Ignore KeyNotFound — the key may not exist in tree
-                            let _ = self.tree.delete(&key);
+                            match self.tree.delete(&key) {
+                                Ok(())
+                                | Err(motion_storage::sagetree::SageTreeError::KeyNotFound) => {}
+                                Err(e) => {
+                                    return Err(StorageError::InvalidOperation(format!(
+                                        "flush delete failed: {e}"
+                                    )))
+                                }
+                            }
                         }
                     }
                 }
                 iter.next();
             }
-            // imm.mark_flushed(); // already consumed
+        }
+        if consolidate {
+            self.tree.try_consolidate_all().map_err(|e| {
+                StorageError::InvalidOperation(format!("consolidation failed: {e}"))
+            })?;
         }
 
         // Flush the SageTree pager to disk
@@ -526,6 +550,7 @@ impl HybridStore {
             .flush()
             .map_err(|e| StorageError::InvalidOperation(format!("tree flush failed: {}", e)))?;
 
+        frozen.clear();
         let mut stats = self.stats.write();
         stats.flush_count += 1;
         stats.rows_flushed += total_flushed;
@@ -566,8 +591,9 @@ impl HybridStore {
 
     /// Clears all data (MemTable + SageTree).
     pub fn clear(&self) {
+        let mut active = self.active.write();
         let new_id = self.next_memtable_id.fetch_add(1, Ordering::Relaxed);
-        *self.active.write() = Arc::new(MemTable::new(new_id, self.config.memtable_size, 1));
+        *active = Arc::new(MemTable::new(new_id, self.config.memtable_size, 1));
         self.frozen.write().clear();
         self.tree.clear();
         self.sequence.store(1, Ordering::Relaxed);
@@ -642,6 +668,57 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0], (b"a".to_vec(), b"1".to_vec()));
         assert_eq!(results[1], (b"c".to_vec(), b"3".to_vec()));
+    }
+
+    #[test]
+    fn vacuum_keeps_latest_version_across_generations() {
+        let store = HybridStore::new();
+        for k in [b"a", b"b"] {
+            store.insert(k.to_vec(), b"original".to_vec()).unwrap();
+        }
+        store.flush().unwrap();
+        for k in [b"a", b"b"] {
+            store.update(k.to_vec(), b"old".to_vec()).unwrap();
+        }
+        store.freeze_active();
+        store.delete(b"b").unwrap();
+        store.update(b"a".to_vec(), b"new".to_vec()).unwrap();
+        store.update(b"a".to_vec(), b"latest".to_vec()).unwrap();
+        let expected = vec![(b"a".to_vec(), b"latest".to_vec())];
+        assert_eq!(store.scan_all().unwrap(), expected);
+        for _ in 0..2 {
+            store.vacuum().unwrap();
+            assert!(store.frozen.read().is_empty());
+            assert!(store.active.read().is_empty());
+            assert_eq!(store.tree().pending_deltas(), 0);
+            assert_eq!(store.scan_all().unwrap(), expected);
+            assert_eq!(store.get(b"b").unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn vacuum_serializes_with_writers() {
+        let store = HybridStore::new();
+        std::thread::scope(|scope| {
+            for worker in 0..3u8 {
+                let store = &store;
+                scope.spawn(move || {
+                    for i in 0..100u8 {
+                        store.insert(vec![worker, i], vec![i]).unwrap();
+                    }
+                });
+            }
+            for _ in 0..8 {
+                store.vacuum().unwrap();
+            }
+        });
+        store.vacuum().unwrap();
+        assert_eq!(store.scan_all().unwrap().len(), 300);
+        for worker in 0..3u8 {
+            for i in 0..100u8 {
+                assert_eq!(store.get(&[worker, i]).unwrap(), Some(vec![i]));
+            }
+        }
     }
 
     #[test]

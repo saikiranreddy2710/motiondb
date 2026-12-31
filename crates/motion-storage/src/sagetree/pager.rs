@@ -43,6 +43,10 @@ const FREE_PAGE_MARKER: u8 = 0x00;
 /// because the `SageTree` holds a `dyn Pager` behind a trait object
 /// shared across threads.
 pub trait Pager: Send + Sync + std::fmt::Debug {
+    /// Maximum serialized node payload, excluding the page envelope.
+    fn payload_limit(&self) -> Option<usize> {
+        None
+    }
     // ── Leaf nodes ──────────────────────────────────────────────
 
     /// Load a leaf node (with its delta chain) by page ID.
@@ -220,11 +224,19 @@ impl FilePager {
     /// If the file exists, all pages are loaded into the cache. If it
     /// doesn't exist, a new empty file is created.
     pub fn open(path: impl Into<PathBuf>) -> SageTreeResult<Self> {
-        let path = path.into();
+        Self::load(path.into(), false)
+    }
+
+    /// Open a database tree without silently dropping unreadable pages.
+    pub fn open_checked(path: impl Into<PathBuf>) -> SageTreeResult<Self> {
+        Self::load(path.into(), true)
+    }
+
+    fn load(path: PathBuf, checked: bool) -> SageTreeResult<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(!checked)
             .open(&path)?;
 
         let mut pager = Self {
@@ -237,13 +249,13 @@ impl FilePager {
         };
 
         // Load existing pages from the file into cache
-        pager.load_all()?;
+        pager.load_all(checked)?;
 
         Ok(pager)
     }
 
     /// Load all pages from the data file into the in-memory cache.
-    fn load_all(&mut self) -> SageTreeResult<()> {
+    fn load_all(&mut self, checked: bool) -> SageTreeResult<()> {
         let file = self.file.get_mut().unwrap();
         let file_len = file.metadata()?.len();
 
@@ -251,6 +263,9 @@ impl FilePager {
             return Ok(());
         }
 
+        if checked && file_len % FILE_PAGE_SIZE as u64 != 0 {
+            return Err(SageTreeError::serialization("truncated tree page"));
+        }
         let num_pages = file_len / FILE_PAGE_SIZE as u64;
         let mut buf = vec![0u8; FILE_PAGE_SIZE];
         let mut max_page_id = 0u64;
@@ -259,13 +274,20 @@ impl FilePager {
             let offset = page_idx * FILE_PAGE_SIZE as u64;
             file.seek(SeekFrom::Start(offset))?;
 
-            if let Err(_) = file.read_exact(&mut buf) {
-                // Short read (partial page at end of file), skip
-                continue;
-            }
+            file.read_exact(&mut buf)?;
+            let corrupt = || SageTreeError::CorruptedPage {
+                page_id: PageId::new(page_idx),
+                reason: "invalid page envelope, checksum or node data".into(),
+            };
 
             let node_type_byte = buf[0];
             if node_type_byte == FREE_PAGE_MARKER {
+                if checked && buf.iter().any(|b| *b != 0) {
+                    return Err(corrupt());
+                }
+                if page_idx == 0 {
+                    continue;
+                }
                 // Free page, skip
                 self.free_pages
                     .get_mut()
@@ -276,6 +298,9 @@ impl FilePager {
 
             let data_len = u32::from_le_bytes(buf[1..5].try_into().unwrap()) as usize;
             if data_len == 0 || ENVELOPE_HEADER + data_len > FILE_PAGE_SIZE {
+                if checked {
+                    return Err(corrupt());
+                }
                 continue; // Corrupted or empty, skip
             }
 
@@ -283,6 +308,9 @@ impl FilePager {
             let data = &buf[ENVELOPE_HEADER..ENVELOPE_HEADER + data_len];
             let computed_crc = crc32fast::hash(data);
             if stored_crc != computed_crc {
+                if checked {
+                    return Err(corrupt());
+                }
                 // CRC mismatch — page is corrupt, treat as free
                 self.free_pages
                     .get_mut()
@@ -297,6 +325,8 @@ impl FilePager {
                     if let Ok(leaf) = LeafNode::deserialize(data) {
                         let delta = DeltaNode::new(leaf, 8);
                         self.leaf_cache.get_mut().unwrap().insert(page_id, delta);
+                    } else if checked {
+                        return Err(corrupt());
                     }
                 }
                 Some(NodeType::Internal) => {
@@ -305,9 +335,14 @@ impl FilePager {
                             .get_mut()
                             .unwrap()
                             .insert(page_id, internal);
+                    } else if checked {
+                        return Err(corrupt());
                     }
                 }
                 _ => {
+                    if checked {
+                        return Err(corrupt());
+                    }
                     // Unknown type, treat as free
                     self.free_pages.get_mut().unwrap().push(page_id);
                 }
@@ -322,6 +357,61 @@ impl FilePager {
         }
 
         Ok(())
+    }
+
+    /// Locate the unique root from child pointers. Old roots may still have
+    /// their root flag set after a split, so flags alone are insufficient.
+    pub(super) fn topology(&self) -> SageTreeResult<Option<(PageId, usize, usize, usize)>> {
+        let leaves = self.leaf_cache.read().unwrap();
+        let internal = self.internal_cache.read().unwrap();
+        if leaves.is_empty() && internal.is_empty() {
+            return Ok(None);
+        }
+        let invalid = || SageTreeError::serialization("invalid tree topology");
+        let mut roots: std::collections::HashSet<_> =
+            internal.keys().chain(leaves.keys()).copied().collect();
+        for node in internal.values() {
+            for child in node.children() {
+                if !roots.remove(&child) {
+                    return Err(invalid());
+                }
+            }
+        }
+        if roots.len() != 1 {
+            return Err(invalid());
+        }
+        let root = *roots.iter().next().unwrap();
+        let mut pending = vec![(root, 0)];
+        let mut height = None;
+        let mut visited = 0;
+        let mut previous = None;
+        while let Some((id, depth)) = pending.pop() {
+            visited += 1;
+            if let Some(node) = internal.get(&id) {
+                pending.extend(
+                    node.children()
+                        .into_iter()
+                        .rev()
+                        .map(|child| (child, depth + 1)),
+                );
+            } else {
+                if *height.get_or_insert(depth) != depth || previous.is_some_and(|next| next != id)
+                {
+                    return Err(invalid());
+                }
+                previous = Some(leaves[&id].base.header.next_page);
+            }
+        }
+        if visited != leaves.len() + internal.len() || previous.is_some_and(|next| next.is_valid())
+        {
+            return Err(invalid());
+        }
+        Ok(Some((
+            root,
+            height.ok_or_else(invalid)?,
+            leaves.len(),
+            internal.len(),
+        )))
     }
 
     /// Write a single page to the data file.
@@ -366,6 +456,10 @@ impl FilePager {
 }
 
 impl Pager for FilePager {
+    fn payload_limit(&self) -> Option<usize> {
+        Some(FILE_PAGE_SIZE - ENVELOPE_HEADER)
+    }
+
     fn get_leaf(&self, page_id: PageId) -> SageTreeResult<DeltaNode> {
         let cache = self.leaf_cache.read().unwrap();
         cache
@@ -673,6 +767,7 @@ mod tests {
             file.sync_all().unwrap();
         }
 
+        assert!(FilePager::open_checked(&path).is_err());
         // Step 3: Re-open the FilePager — the corrupted page should be
         // treated as free (CRC mismatch), so get_leaf should return an error
         {
